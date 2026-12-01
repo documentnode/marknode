@@ -86,18 +86,106 @@ function utf8Length(text: string): number {
   return bytes;
 }
 
+/** The most operation calls (`find` and writes) one run may make. */
+export const MAX_OPERATION_CALLS = 200;
+
+/** The other-case characters of one character, each a single code point (`ß` has none: it uppercases to `SS`). */
+function otherCaseVariants(character: string): string[] {
+  const variants = new Set([character.toLowerCase(), character.toUpperCase()]);
+  variants.delete(character);
+  return [...variants].filter((variant) => [...variant].length === 1);
+}
+
+/**
+ * A group that matches every case variant of `replacement` except `replacement` itself, for a spelling that is
+ * `replacement` up to case: under the query's case-insensitive flag, an alternation over the positions `i` where the
+ * replacement's character has another case. Alternative `i` holds the exact characters before `i` and a character
+ * of another case at `i`, both in `(?-i:...)`, then the rest case-insensitively. The first position where a text
+ * differs from the replacement picks the alternative, so every variant but the replacement is covered once. Only
+ * non-capturing groups are used, so the spelling stays one capture group. Null when the replacement has no cased
+ * character. Limit: characters whose Unicode case folding reaches beyond `toLowerCase`/`toUpperCase` (such as the
+ * Kelvin sign for `k`) are not matched.
+ */
+function buildGroupExcludingReplacement(replacement: string): string | null {
+  const characters = [...replacement];
+  const alternatives: string[] = [];
+  characters.forEach((character, index) => {
+    const variants = otherCaseVariants(character);
+    if (variants.length === 0) {
+      return;
+    }
+    const differing = variants.length === 1 ? escapeForRustRegex(variants[0]) : `[${variants.map(escapeForRustRegex).join('')}]`;
+    const exactPrefix = characters.slice(0, index).map(escapeForRustRegex).join('');
+    const rest = characters.slice(index + 1).map(escapeForRustRegex).join('');
+    alternatives.push(`(?-i:${exactPrefix}${differing})${rest}`);
+  });
+  return alternatives.length === 0 ? null : `(${alternatives.join('|')})`;
+}
+
+interface QueryEntry {
+  term: Term;
+  spelling: string;
+  /** The capture group of this spelling. */
+  group: string;
+  /** UTF-8 bytes of the plain escaped spelling: orders the alternation longest spelling first. */
+  spellingBytes: number;
+}
+
+/**
+ * The entries of one term's spellings in one case class. Text already equal to the replacement is kept out of the
+ * query, so every match the query returns is a real change and the 1000 limit counts changes:
+ * - match case: a spelling that is the replacement is dropped;
+ * - ignore case: a spelling that is the replacement up to case becomes the group of every case variant of the
+ *   replacement except the replacement. When that group would not fit the 1 KiB query limit it falls back to the
+ *   plain spelling, which also matches the replacement; `collectMatches` then drops those matches.
+ */
+function buildEntries(term: Term): QueryEntry[] {
+  const entries: QueryEntry[] = [];
+  const excludingGroups = new Set<string>();
+  for (const spelling of term.spellings) {
+    const plainGroup = `(${escapeForRustRegex(spelling)})`;
+    let group = plainGroup;
+    if (term.matchCase) {
+      if (spelling === term.replacement) {
+        continue;
+      }
+    } else if (spelling.toLowerCase() === term.replacement.toLowerCase()) {
+      const excludingGroup = buildGroupExcludingReplacement(term.replacement);
+      if (excludingGroup === null) {
+        continue;
+      }
+      if (utf8Length(excludingGroup) <= MAX_QUERY_BYTES) {
+        if (excludingGroups.has(excludingGroup)) {
+          continue;
+        }
+        excludingGroups.add(excludingGroup);
+        group = excludingGroup;
+      }
+    }
+    entries.push({ term, spelling, group, spellingBytes: utf8Length(plainGroup) });
+  }
+  return entries;
+}
+
+function describeSpelling(spelling: string): string {
+  const characters = [...spelling];
+  return characters.length > 60 ? `${characters.slice(0, 60).join('')}...` : spelling;
+}
+
 /**
  * Combines the spellings into as few queries as the 1 KiB limit allows. Per case class the
  * spellings are sorted longest first (so the leftmost-first alternation prefers the longer
- * spelling at one position) and joined as `(s1)|(s2)|...`.
+ * spelling at one position) and joined as `(s1)|(s2)|...`. Text already equal to its replacement
+ * is kept out of the queries (see `buildEntries`). Throws when the dictionary needs more `find`
+ * calls than a run may make, leaving one for `replaceText`.
  */
 export function buildQueries(terms: readonly Term[]): TermQuery[] {
   const queries: TermQuery[] = [];
   for (const caseSensitive of [false, true]) {
     const entries = terms
       .filter((term) => term.matchCase === caseSensitive)
-      .flatMap((term) => term.spellings.map((spelling) => ({ term, group: `(${escapeForRustRegex(spelling)})` })));
-    entries.sort((a, b) => utf8Length(b.group) - utf8Length(a.group));
+      .flatMap(buildEntries);
+    entries.sort((a, b) => b.spellingBytes - a.spellingBytes);
     let current: { groups: string[]; groupTerms: Term[]; bytes: number } = { groups: [], groupTerms: [], bytes: 0 };
     const flush = (): void => {
       if (current.groups.length > 0) {
@@ -105,10 +193,10 @@ export function buildQueries(terms: readonly Term[]): TermQuery[] {
       }
       current = { groups: [], groupTerms: [], bytes: 0 };
     };
-    for (const { term, group } of entries) {
+    for (const { term, spelling, group, spellingBytes } of entries) {
       const groupBytes = utf8Length(group);
-      if (groupBytes > MAX_QUERY_BYTES) {
-        throw new Error(`A spelling in data/terms.md is longer than ${MAX_QUERY_BYTES} bytes: ${term.spellings[0]}`);
+      if (spellingBytes > MAX_QUERY_BYTES) {
+        throw new Error(`The spelling "${describeSpelling(spelling)}" in data/terms.md is too long: its search pattern is ${spellingBytes} bytes (each punctuation character gains a backslash), over the ${MAX_QUERY_BYTES} byte limit`);
       }
       const separatorBytes = current.groups.length === 0 ? 0 : 1;
       if (current.bytes + separatorBytes + groupBytes > MAX_QUERY_BYTES) {
@@ -120,21 +208,24 @@ export function buildQueries(terms: readonly Term[]): TermQuery[] {
     }
     flush();
   }
+  if (queries.length + 1 > MAX_OPERATION_CALLS) {
+    throw new Error(`The dictionary data/terms.md needs ${queries.length} searches, but a run can make at most ${MAX_OPERATION_CALLS - 1} (one more operation writes the changes); remove some spellings`);
+  }
   return queries;
 }
 
-function comparePositions(a: TextPosition, b: TextPosition): number {
+export function comparePositions(a: TextPosition, b: TextPosition): number {
   return a.line !== b.line ? a.line - b.line : a.column - b.column;
 }
 
 export interface CollectedMatches {
   matches: TermMatch[];
-  /** True when some query had more than `MAX_MATCHES` matches, so later matches were not collected. */
+  /** True when a query returned `doc.find`'s limit of matches (so it may hold more), or more than `MAX_MATCHES` remain after merging: some later changes were not collected. */
   truncated: boolean;
 }
 
 /**
- * The matches of all queries in document order, at most `MAX_MATCHES`. A match that overlaps an earlier kept one is
+ * The changes of all queries in document order, at most `MAX_MATCHES`. A match that overlaps an earlier kept one is
  * dropped (at one start the longer match comes first), because `ui.review` refuses overlaps.
  * `node` limits the search to that node's section.
  */
@@ -148,8 +239,10 @@ export function collectMatches(doc: Doc, queries: readonly TermQuery[], node?: N
     for (const match of result.matches) {
       const groups = match.groups?.byIndex ?? [];
       const groupIndex = groups.findIndex((text, index) => index > 0 && text !== '');
-      if (groupIndex > 0 && groupTerms[groupIndex - 1] !== undefined) {
-        found.push({ range: match.range, text: match.text, term: groupTerms[groupIndex - 1] });
+      const term = groupTerms[groupIndex - 1];
+      // Safety net: the queries keep text equal to its replacement out, but a match that is one is no change.
+      if (groupIndex > 0 && term !== undefined && match.text !== term.replacement) {
+        found.push({ range: match.range, text: match.text, term });
       }
     }
   }

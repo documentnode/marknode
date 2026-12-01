@@ -46,11 +46,63 @@ function utf8Length(text) {
   }
   return bytes;
 }
+var MAX_OPERATION_CALLS = 200;
+function otherCaseVariants(character) {
+  const variants = /* @__PURE__ */ new Set([character.toLowerCase(), character.toUpperCase()]);
+  variants.delete(character);
+  return [...variants].filter((variant) => [...variant].length === 1);
+}
+function buildGroupExcludingReplacement(replacement) {
+  const characters = [...replacement];
+  const alternatives = [];
+  characters.forEach((character, index) => {
+    const variants = otherCaseVariants(character);
+    if (variants.length === 0) {
+      return;
+    }
+    const differing = variants.length === 1 ? escapeForRustRegex(variants[0]) : `[${variants.map(escapeForRustRegex).join("")}]`;
+    const exactPrefix = characters.slice(0, index).map(escapeForRustRegex).join("");
+    const rest = characters.slice(index + 1).map(escapeForRustRegex).join("");
+    alternatives.push(`(?-i:${exactPrefix}${differing})${rest}`);
+  });
+  return alternatives.length === 0 ? null : `(${alternatives.join("|")})`;
+}
+function buildEntries(term) {
+  const entries = [];
+  const excludingGroups = /* @__PURE__ */ new Set();
+  for (const spelling of term.spellings) {
+    const plainGroup = `(${escapeForRustRegex(spelling)})`;
+    let group = plainGroup;
+    if (term.matchCase) {
+      if (spelling === term.replacement) {
+        continue;
+      }
+    } else if (spelling.toLowerCase() === term.replacement.toLowerCase()) {
+      const excludingGroup = buildGroupExcludingReplacement(term.replacement);
+      if (excludingGroup === null) {
+        continue;
+      }
+      if (utf8Length(excludingGroup) <= MAX_QUERY_BYTES) {
+        if (excludingGroups.has(excludingGroup)) {
+          continue;
+        }
+        excludingGroups.add(excludingGroup);
+        group = excludingGroup;
+      }
+    }
+    entries.push({ term, spelling, group, spellingBytes: utf8Length(plainGroup) });
+  }
+  return entries;
+}
+function describeSpelling(spelling) {
+  const characters = [...spelling];
+  return characters.length > 60 ? `${characters.slice(0, 60).join("")}...` : spelling;
+}
 function buildQueries(terms) {
   const queries = [];
   for (const caseSensitive of [false, true]) {
-    const entries = terms.filter((term) => term.matchCase === caseSensitive).flatMap((term) => term.spellings.map((spelling) => ({ term, group: `(${escapeForRustRegex(spelling)})` })));
-    entries.sort((a, b) => utf8Length(b.group) - utf8Length(a.group));
+    const entries = terms.filter((term) => term.matchCase === caseSensitive).flatMap(buildEntries);
+    entries.sort((a, b) => b.spellingBytes - a.spellingBytes);
     let current = { groups: [], groupTerms: [], bytes: 0 };
     const flush = () => {
       if (current.groups.length > 0) {
@@ -58,10 +110,10 @@ function buildQueries(terms) {
       }
       current = { groups: [], groupTerms: [], bytes: 0 };
     };
-    for (const { term, group } of entries) {
+    for (const { term, spelling, group, spellingBytes } of entries) {
       const groupBytes = utf8Length(group);
-      if (groupBytes > MAX_QUERY_BYTES) {
-        throw new Error(`A spelling in data/terms.md is longer than ${MAX_QUERY_BYTES} bytes: ${term.spellings[0]}`);
+      if (spellingBytes > MAX_QUERY_BYTES) {
+        throw new Error(`The spelling "${describeSpelling(spelling)}" in data/terms.md is too long: its search pattern is ${spellingBytes} bytes (each punctuation character gains a backslash), over the ${MAX_QUERY_BYTES} byte limit`);
       }
       const separatorBytes = current.groups.length === 0 ? 0 : 1;
       if (current.bytes + separatorBytes + groupBytes > MAX_QUERY_BYTES) {
@@ -72,6 +124,9 @@ function buildQueries(terms) {
       current.groupTerms.push(term);
     }
     flush();
+  }
+  if (queries.length + 1 > MAX_OPERATION_CALLS) {
+    throw new Error(`The dictionary data/terms.md needs ${queries.length} searches, but a run can make at most ${MAX_OPERATION_CALLS - 1} (one more operation writes the changes); remove some spellings`);
   }
   return queries;
 }
@@ -88,8 +143,9 @@ function collectMatches(doc, queries, node) {
     for (const match of result.matches) {
       const groups = match.groups?.byIndex ?? [];
       const groupIndex = groups.findIndex((text, index) => index > 0 && text !== "");
-      if (groupIndex > 0 && groupTerms[groupIndex - 1] !== void 0) {
-        found.push({ range: match.range, text: match.text, term: groupTerms[groupIndex - 1] });
+      const term = groupTerms[groupIndex - 1];
+      if (groupIndex > 0 && term !== void 0 && match.text !== term.replacement) {
+        found.push({ range: match.range, text: match.text, term });
       }
     }
   }
@@ -113,7 +169,7 @@ async function find_next_default(context) {
     return;
   }
   const selectionEnd = context.selection?.range.end ?? { line: 0, column: 0 };
-  const nextMatch = matches.find(({ range }) => range.start.line > selectionEnd.line || range.start.line === selectionEnd.line && range.start.column >= selectionEnd.column) ?? matches[0];
+  const nextMatch = matches.find(({ range }) => comparePositions(range.start, selectionEnd) >= 0) ?? matches[0];
   context.ui.select(nextMatch.range);
 }
 export {

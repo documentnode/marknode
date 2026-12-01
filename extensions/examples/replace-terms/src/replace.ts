@@ -4,12 +4,11 @@ import { MAX_MATCHES, buildQueries, collectMatches, loadTerms } from './terms';
 export default async function (context: Context): Promise<void> {
   const queries = buildQueries(loadTerms(context.extension));
   const collected = collectMatches(context.doc, queries, context.target ?? undefined);
-  const changes = collected.matches.filter((match) => match.text !== match.term.replacement);
-  if (changes.length === 0) {
+  if (collected.matches.length === 0) {
     context.ui.toast('No terms to replace');
     return;
   }
-  const items = changes.map(({ range, term }) => ({
+  const items = collected.matches.map(({ range, term }) => ({
     range,
     replacement: term.replacement,
     label: term.replacement,

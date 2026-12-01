@@ -46,7 +46,7 @@ jobs:
       - name: Test built-in behavior
         run: npm test
 
-      - name: Fail if a committed .js differs from its TypeScript source
+      - name: Fail if a committed .js or .mnext differs from its source
         run: git diff --exit-code
 
       - name: Fail if the build produced files that are not committed

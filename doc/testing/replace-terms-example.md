@@ -30,7 +30,7 @@ Verifies taskhub#1354 (spec FR-18, design "Replace terms example (FR-18)" in doc
 Proves: "`npm run build` then `git diff --exit-code` is clean"; "committed ... canonical".
 Surface: backend. Exercises: `extensions/build.mjs`, `extensions/pack.mjs`, `extensions/examples/*`.
 
-1. `cd extensions && npm ci && npm run typecheck && npm run build && npm test`. Expected: all exit 0, 83 tests pass.
+1. `cd extensions && npm ci && npm run typecheck && npm run build && npm test`. Expected: all exit 0 (the count is in the `npm test` summary), no failures.
 2. `git add -A` (so new files are tracked), `npm run build` again, `git status --porcelain`.
    Expected: no `MM`/` M`/`??` lines (nothing changed by the rebuild); `git diff --exit-code` exits 0.
 3. `shasum -a 256 examples/*/*.mnext examples/*/scripts/*.js` before and after a further `npm run build`.
@@ -69,17 +69,18 @@ Exercises: `scripts/replace.js`, `scripts/find-next.js`, `data/terms.md`.
    Expected: `find` never errors; Replace terms offers MarkNode/GitHub/email (code fence and `E-MAIL` untouched), one `replaceText`;
    a target limits to its section; Find next term moves, wraps, and toasts "No terms found"; a table-less dictionary throws
    "The dictionary data/terms.md has no table with Find and Replace with columns"; 1200 matches review 1000 with the note;
-   400 spellings take 6 `find` calls.
+   400 spellings take 6 `find` calls; 1,500 wrong spellings take two runs (1,000 then 500) and a third finds nothing.
 
 ### 5. In the app (manual; not run unattended)
 
 Start at: MarkNode (2.3.0+) on an isolated data directory with a document containing `Marknode`, `Github`, `e-mail`.
 
-1. **Tools > Templates & Extensions… > Extensions > Import…**, choose `example.replace-terms.mnext`. Expected: preview names "Replace terms"; **Install** succeeds.
+1. **Tools > Templates & Extensions… > Extensions > Import…**, choose `example.replace-terms.mnext`. Expected: the preview names "Replace terms", lists both commands (**Replace terms**, **Find next term**) and the permissions `doc.read` and `doc.write`; **Install** succeeds.
 2. In the editor type `/` and choose **Replace terms**. Expected: a review titled "Replace terms" lists each change (label = replacement, detail = note), apply button "Replace".
 3. Press **Replace**. Expected: all accepted text replaced; one Undo reverts all.
-4. Run **Find next term** repeatedly. Expected: each term is selected in turn, wrapping after the last; with no terms, toast "No terms found".
-5. **Data > terms.md > Open**, delete the table, save, run either command. Expected: failure message "The dictionary data/terms.md has no table with Find and Replace with columns".
+4. Run **Find next term** from the command picker (typing `/` replaces a selected term, so after the first run use the picker or **Run Again**) repeatedly. Expected: each term that still needs changing is selected in turn, wrapping after the last; text already correct (`MarkNode`, `GitHub`) is skipped; with no terms, toast "No terms found".
+5. Run again for the rest: paste 1,500 lines of `Marknode`, run **Replace terms** and press **Replace**. Expected: the first review lists 1,000 changes with the note "Showing the first 1000; run again for the rest". Run it again. Expected: 500 changes, no note; after **Replace**, a third run toasts "No terms to replace".
+6. **Data > terms.md > Open**, delete the table, save, run either command. Expected: failure message "The dictionary data/terms.md has no table with Find and Replace with columns".
 
 ## Cleanup
 

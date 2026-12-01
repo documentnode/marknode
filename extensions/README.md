@@ -224,21 +224,38 @@ a dictionary after the user has reviewed each change, and selects the next term.
   `extension.readTable('terms.md')`; a user edits it with **Data → Open** in the Extensions section,
   and the next run uses it. Without a `Find` and `Replace with` table the commands throw "The
   dictionary data/terms.md has no table with Find and Replace with columns".
-- **Few `find` calls.** A run may make 200 operation calls and a `find` query is at most 1,024 bytes,
-  so `buildQueries` combines the spellings of each case class (`caseSensitive` false or true), longest
-  first, as `(spelling1)|(spelling2)|…`, escaped for the Rust `regex` syntax and cut into queries under
-  1 KiB. The call uses `regex: true, wholeWord: true, skip: 'code'`, and `groups.byIndex` tells which
-  spelling, hence which term, matched. About one call per kibibyte of spellings.
+- **Few `find` calls.** A run may make 200 operation calls and a `find` query is at most 1,024
+  bytes, so `buildQueries` combines the spellings of each case class (`caseSensitive` false or true),
+  longest first, as `(spelling1)|(spelling2)|…`, escaped for the Rust `regex` syntax and cut into
+  queries of at most 1 KiB. The call uses `regex: true, wholeWord: true, skip: 'code'`, and
+  `groups.byIndex` tells which spelling, hence which term, matched. About one call per kibibyte of
+  spellings; a dictionary that needs more than 199 queries (one operation is left for the write) is
+  refused with a message. Whole-word matching means a spelling that starts or ends with punctuation
+  (`C++`, `.NET`) never matches.
+- **Text that is already correct is never searched for.** `doc.find` returns only the first 1,000
+  matches and has no offset, so a match that needs no change would crowd out the ones that do.
+  A case-sensitive spelling that is its replacement is left out of the queries. A case-insensitive
+  spelling that is its replacement up to case (`Marknode` for `MarkNode`) becomes the group of every
+  case variant of the replacement except the replacement itself, written with inline flags: for each
+  position where the replacement's character has another case, `(?-i:<exact prefix><other case>)`
+  followed by the rest under the query's case-insensitive flag. If that form would not fit in 1 KiB
+  (a replacement of roughly 50 or more letters) the plain spelling is searched instead and the
+  matches equal to the replacement are dropped afterwards, so such a term can still crowd out others
+  past 1,000 matches. Characters whose case folding goes beyond `toLowerCase` and `toUpperCase` (the
+  Kelvin sign for `k`) are not found by the variant form.
 - **Replace terms** (`src/replace.ts`) calls `collectMatches` over the target's section (`node:
-  context.target`) or the whole document, drops matches whose text already equals the replacement
-  (and matches overlapping an earlier one, which `ui.review` refuses), reviews the rest with
+  context.target`) or the whole document, drops matches overlapping an earlier one (which
+  `ui.review` refuses), reviews the rest with
   `ui.review(items, { title: 'Replace terms', applyLabel: 'Replace', note })` where each item is
   `{ range, replacement, label: replacement, detail: note }`, and writes the accepted items with one
-  `doc.replaceText`. Past 1,000 changes it reviews the first 1,000 and sets `note` to "Showing the
-  first 1000; run again for the rest".
-- **Find next term** (`src/find-next.ts`) selects the first match that starts at or after the end of
+  `doc.replaceText`. Every match is a change, so the 1,000 limit counts changes: past 1,000 it
+  reviews the first 1,000 and sets `note` to "Showing the first 1000; run again for the rest", and
+  running it again reviews the rest.
+- **Find next term** (`src/find-next.ts`) uses the same queries, so it moves between the terms that
+  still need changing. It selects the first match that starts at or after the end of
   `selection.range` (the document start when `selection` is `null`), else the first match of the
-  document, with `ui.select(match.range)`. It writes nothing.
+  document, with `ui.select(match.range)`. It sees the first 1,000 changes: past the 1,000th it
+  wraps to the first. It writes nothing.
 
 ## Permissions and approval
 
@@ -327,8 +344,10 @@ app shows under **Technical details**. The manifest is written as the app re-ser
 `npm run build` packs every package in `examples/` (see [`pack.mjs`](pack.mjs), which mirrors the
 app's canonical serialisation): after bundling it writes `<id>.mnext` beside the `manifest.json`,
 holding the manifest, the manifest's scripts, templates, themes and styles, and every
-`data/<name>.md`, `.json` or `.txt` file. It refuses a path outside the rules above, a file that is
-not UTF-8 and a result over 256 KiB. The file name has no version, so a link to it stays valid.
+`data/<name>.md`, `.json` or `.txt` file. It skips dot files and atomic-save temporaries in `data/`
+(as the app's folder reader does) and refuses a manifest the app would refuse (ids, versions,
+permissions, products, commands and menus), a path outside the rules above (so also a `data/` file of
+another type), a file that is not UTF-8 and a result over 256 KiB. A UTF-8 byte order mark is kept. The file name has no version, so a link to it stays valid.
 The committed `.mnext` files are [`example.section-tools.mnext`](examples/section-tools/example.section-tools.mnext)
 and [`example.replace-terms.mnext`](examples/replace-terms/example.replace-terms.mnext).
 
