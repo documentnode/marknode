@@ -76,7 +76,7 @@ test('the manifest is normalised like the app: default products and empty contri
 });
 
 test('an unknown manifest key is refused', () => {
-  assert.throws(() => canonicalPackageText({ id: 'a.b', name: 'N', version: '1.0.0', minAppVersion: '1.0.0', permissions: [], homepage: 'x' }, {}), /unknown key/);
+  assert.throws(() => canonicalPackageText({ id: 'a.b', name: 'N', version: '1.0.0', minAppVersion: '1.0.0', permissions: [], contributes: {}, homepage: 'x' }, {}), /unknown key/);
 });
 
 const validManifest = () => ({
@@ -123,6 +123,8 @@ test('validateManifest refuses what the app refuses for a Package origin', () =>
     ['a command listed twice in a menu', (m) => { m.contributes.menus['editor/slash'] = ['go', 'go']; }, /more than once/],
     ['a duplicate template', (m) => { m.contributes.templates = ['templates/a.md', 'templates/a.md']; }, /template .* more than once/],
     ['a template outside templates/', (m) => { m.contributes.templates = ['data/a.md']; }, /must be templates\/<name>\.md/],
+    ['a manifest without contributes', (m) => { delete m.contributes; }, /`contributes` is required/],
+    ['a contributes that is not an object', (m) => { m.contributes = []; }, /`contributes` is required/],
   ];
   for (const [name, change, message] of refusals) {
     const manifest = validManifest();

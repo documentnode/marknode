@@ -95,26 +95,35 @@ function comparePositions(a, b) {
 
 /**
  * A document of `text` with `doc.find` behaving as the app's: regex (Rust syntax, checked), whole
- * word, case, `skip: 'code'` (fenced blocks), a node's section (sections: indexPath -> [first, last line])
- * and the 1000 limit; case-insensitive queries are modelled by `toJavaScriptPattern`; `lines` (default: `text` split)
- * is the document, which `replaceText` edits; it enforces the 1024-byte query and the 200-call limits.
+ * word, case, `skip: 'code'` (fenced blocks), a node's section (sections: indexPath -> [first, last line]),
+ * the 1000 limit and the 40 units of line context before and after each match; `lines` (default: `text` split)
+ * is the document, which `replaceText` edits. It counts every call the host counts (`find`, every `ui.*`,
+ * `replaceText`; not `readTable`) in `log.calls` and enforces the 1024-byte query and 200-call limits.
+ *
+ * The regex model is faithful for ASCII text only: case-insensitive queries are modelled by `toJavaScriptPattern`
+ * per UTF-16 unit (so no multi-unit or Unicode-only case folding), and JavaScript's `\b` is an ASCII word boundary
+ * where Rust's is Unicode. The real Rust engine is not available to these tests.
  */
 function createFakeContext({ text, lines = text.split('\n'), termsMarkdown = shippedTermsMarkdown, sections = {}, target = null, selection = null, review = (items) => items }) {
-  const log = { queries: [], findOptions: [], reviews: [], replaceCalls: [], toasts: [], selects: [] };
+  const log = { queries: [], findOptions: [], reviews: [], replaceCalls: [], toasts: [], selects: [], calls: 0 };
+  const countCall = () => {
+    log.calls += 1;
+    assert.ok(log.calls <= 200, 'more than 200 operation calls');
+  };
   const context = {
     target,
     selection,
     extension: { readTable: (path) => { assert.equal(path, 'terms.md'); return readFirstTable(termsMarkdown); } },
     ui: {
-      toast: (message) => log.toasts.push(message),
-      review: (items, options) => { log.reviews.push({ items, options }); return review(items); },
-      select: (range) => log.selects.push(range),
+      toast: (message) => { countCall(); log.toasts.push(message); },
+      review: (items, options) => { countCall(); log.reviews.push({ items, options }); return review(items); },
+      select: (range) => { countCall(); log.selects.push(range); },
     },
     doc: {
       find(query, options = {}) {
+        countCall();
         log.queries.push(query);
         log.findOptions.push(options);
-        assert.ok(log.queries.length <= 200, 'more than 200 operation calls');
         assert.ok(Buffer.byteLength(query, 'utf8') <= 1024, 'query over 1 KiB');
         assert.equal(options.regex, true);
         assert.equal(options.wholeWord, true);
@@ -130,11 +139,12 @@ function createFakeContext({ text, lines = text.split('\n'), termsMarkdown = shi
           if (line.startsWith('```')) { inFence = !inFence; return; }
           if (inFence || lineIndex < firstLine || lineIndex > lastLine) return;
           for (const match of line.matchAll(pattern)) {
+            const end = match.index + match[0].length;
             matches.push({
               text: match[0],
-              before: '', after: '', node: indexPath ?? null,
+              before: line.slice(Math.max(0, match.index - 40), match.index), after: line.slice(end, end + 40), node: indexPath ?? null,
               groups: { byIndex: [...match].map((group) => group ?? ''), byName: {} },
-              range: { version: 'v1', start: { line: lineIndex, column: match.index }, end: { line: lineIndex, column: match.index + match[0].length } },
+              range: { version: 'v1', start: { line: lineIndex, column: match.index }, end: { line: lineIndex, column: end } },
             });
           }
         });
@@ -142,6 +152,7 @@ function createFakeContext({ text, lines = text.split('\n'), termsMarkdown = shi
         return { matches: matches.slice(0, limit), truncated: matches.length > limit, version: 'v1' };
       },
       replaceText: (edits) => {
+        countCall();
         log.replaceCalls.push(edits);
         for (const { range, text: newText } of [...edits].sort((a, b) => comparePositions(b.range.start, a.range.start))) {
           assert.equal(range.start.line, range.end.line);
@@ -356,52 +367,6 @@ test('a spelling that is its replacement up to case matches every case variant e
   ]);
 });
 
-test('an uncased replacement leaves a spelling equal to it out of the queries', async () => {
-  const termsMarkdown = ['| Find | Replace with |', '| --- | --- |', '| 2024 | 2024 |', '| V-2; v2 | v2 |'].join('\n');
-  const { context, log } = createFakeContext({ text: '2024 V-2 v2 V2 v-2', termsMarkdown });
-  await replaceTerms(context);
-  // "V-2" and "v-2" match the spelling V-2; "V2" differs from the replacement "v2" only in case; "v2" is correct.
-  assert.deepEqual(log.reviews[0].items.map((item) => item.range.start.column), [5, 12, 15]);
-  assert.ok(log.queries.every((query) => !query.includes('2024')));
-});
-
-test('a case-sensitive spelling equal to its replacement is never searched', async () => {
-  const termsMarkdown = ['| Find | Replace with | Match case |', '| --- | --- | --- |', '| email; e-mail | email | yes |'].join('\n');
-  const { context, log } = createFakeContext({ text: 'email e-mail Email', termsMarkdown });
-  await replaceTerms(context);
-  assert.deepEqual(log.queries, ['(e\\-mail)']);
-  assert.deepEqual(log.reviews[0].items.map((item) => item.range), [range(0, 6, 12)]);
-});
-
-test('a dictionary whose spellings are all its replacements makes no find call', async () => {
-  const termsMarkdown = ['| Find | Replace with | Match case |', '| --- | --- | --- |', '| email | email | yes |', '| 42 | 42 | no |'].join('\n');
-  const { context, log } = createFakeContext({ text: 'email 42', termsMarkdown });
-  await replaceTerms(context);
-  assert.equal(log.queries.length, 0);
-  assert.deepEqual(log.toasts, ['No terms to replace']);
-});
-
-test('when the exclusion form would exceed 1 KiB the plain spelling is searched and the equal text is dropped', async () => {
-  const replacement = 'a'.repeat(60);
-  const termsMarkdown = ['| Find | Replace with |', '| --- | --- |', `| ${'A'.repeat(60)} | ${replacement} |`].join('\n');
-  const { context, log } = createFakeContext({ text: `${replacement}\n${'A'.repeat(60)}`, termsMarkdown });
-  await replaceTerms(context);
-  assert.deepEqual(log.queries, [`(${'A'.repeat(60)})`]);
-  assert.deepEqual(log.reviews[0].items.map((item) => item.range.start.line), [1]);
-});
-
-test('Find next term skips text that is already correct', async () => {
-  const { context, log } = createFakeContext({ text: 'MarkNode and GitHub\nMarknode', selection: null });
-  await findNextTerm(context);
-  assert.deepEqual(log.selects, [range(1, 0, 8)]);
-});
-
-test('Find next term with only correct text finds nothing', async () => {
-  const { context, log } = createFakeContext({ text: 'MarkNode and GitHub', selection: null });
-  await findNextTerm(context);
-  assert.deepEqual(log.toasts, ['No terms found']);
-});
-
 test('Find next term past the 1000th match wraps to the first of the 1000 it can see', async () => {
   const { context, log } = createFakeContext({ text: createLines(1200, 'Marknode').join('\n'), selection: { range: range(1100, 0, 0), text: '' } });
   await findNextTerm(context);
@@ -435,13 +400,226 @@ test('a too-long spelling is reported by name with the escaped size and limit', 
   });
 });
 
-test('a dictionary that needs more searches than a run may make fails early with a clear message', async () => {
-  // Each spelling is 1000 bytes of its own, so each takes a query: 200 queries plus the write is over 200 calls.
-  const rows = Array.from({ length: 200 }, (_, index) => `| ${String(index).padStart(3, '0')}${'w'.repeat(900)} | R |`);
-  const termsMarkdown = ['| Find | Replace with |', '| --- | --- |', ...rows].join('\n');
-  const { context, log } = createFakeContext({ text: 'x', termsMarkdown });
-  await assert.rejects(replaceTerms(context), /needs 200 searches, but a run can make at most 199/);
-  assert.equal(log.queries.length, 0);
+/** A dictionary table from rows of [find, replace with, match case, note?]. */
+function dictionary(rows) {
+  return ['| Find | Replace with | Match case | Note |', '| --- | --- | --- | --- |', ...rows.map(([find, replacement, matchCase = 'no', note = '']) => `| ${find} | ${replacement} | ${matchCase} | ${note} |`)].join('\n');
+}
+
+const TOO_MANY_CORRECT_MESSAGE = 'The first 1000 matches need no change; run Replace terms on a smaller section to reach the rest';
+
+test('the first pass searches every spelling plainly, including one equal to its replacement', async () => {
+  const termsMarkdown = dictionary([['Marknode; MarkNode', 'MarkNode'], ['email; e-mail', 'email', 'yes']]);
+  const { context, log } = createFakeContext({ text: 'MarkNode email', termsMarkdown });
+  await replaceTerms(context);
+  assert.deepEqual(log.queries, ['(Marknode)|(MarkNode)', '(e\\-mail)|(email)']);
+  assert.deepEqual(log.toasts, ['No terms to replace']);
+});
+
+test('an uncased replacement equal to a spelling is dropped after the search', async () => {
+  const termsMarkdown = dictionary([['2024', '2024'], ['V-2; v2', 'v2']]);
+  const { context, log } = createFakeContext({ text: '2024 V-2 v2 V2 v-2', termsMarkdown });
+  await replaceTerms(context);
+  // "V-2" and "v-2" match the spelling V-2; "V2" differs from the replacement "v2" only in case; "v2" is correct.
+  assert.deepEqual(log.reviews[0].items.map((item) => item.range.start.column), [5, 12, 15]);
+});
+
+test('a case-sensitive spelling equal to its replacement is dropped from the review', async () => {
+  const termsMarkdown = dictionary([['email; e-mail', 'email', 'yes']]);
+  const { context, log } = createFakeContext({ text: 'email e-mail Email', termsMarkdown });
+  await replaceTerms(context);
+  assert.deepEqual(log.reviews[0].items.map((item) => item.range), [range(0, 6, 12)]);
+});
+
+test('a longer correct term shields a shorter spelling inside it (case-insensitive row)', async () => {
+  const termsMarkdown = dictionary([['google docs; Google docs', 'Google Docs'], ['Docs', 'documents']]);
+  const { context, log } = createFakeContext({ text: 'Open Google Docs and the Docs folder.', termsMarkdown });
+  await replaceTerms(context);
+  assert.deepEqual(log.reviews[0].items.map((item) => [item.replacement, item.range]), [['documents', range(0, 25, 29)]]);
+});
+
+test('a longer correct term shields a shorter spelling inside it and leaves nothing to replace', async () => {
+  const termsMarkdown = dictionary([['Github.io; GitHub.io', 'github.io'], ['Github', 'GitHub']]);
+  const { context, log } = createFakeContext({ text: 'Visit github.io today', termsMarkdown });
+  await replaceTerms(context);
+  assert.equal(log.reviews.length, 0);
+  assert.deepEqual(log.toasts, ['No terms to replace']);
+});
+
+test('an identity row protects the text it names from a shorter spelling', async () => {
+  const termsMarkdown = dictionary([['Google Docs', 'Google Docs', 'yes'], ['Docs', 'documents']]);
+  const { context, log } = createFakeContext({ text: 'Open Google Docs and the Docs folder.', termsMarkdown });
+  await replaceTerms(context);
+  assert.deepEqual(log.reviews[0].items.map((item) => [item.replacement, item.range]), [['documents', range(0, 25, 29)]]);
+});
+
+test('400 spellings in the shape of the shipped dictionary take under 20 calls', async () => {
+  const rows = Array.from({ length: 200 }, (_, index) => {
+    const name = `Acme Widget Pro ${String(index).padStart(3, '0')}`;
+    return [`${name.toLowerCase()}; ${name.replaceAll(' ', '')}`, name];
+  });
+  const text = 'acme widget pro 007 and Acme Widget Pro 008 and AcmeWidgetPro199';
+  const { context, log } = createFakeContext({ text, termsMarkdown: dictionary(rows) });
+  await replaceTerms(context);
+  assert.ok(log.queries.length < 20, `${log.queries.length} find calls`);
+  assert.deepEqual(log.reviews[0].items.map((item) => [item.replacement, item.range.start.column]), [['Acme Widget Pro 007', 0], ['Acme Widget Pro 199', 48]]);
+});
+
+test('a truncated query is searched again without correct text, and shielding still holds there', async () => {
+  const termsMarkdown = dictionary([['Marknode', 'MarkNode'], ['google docs; Google docs', 'Google Docs'], ['Docs', 'documents']]);
+  const lines = ['Open Google Docs and the Docs folder.', ...createLines(1001, 'Marknode')];
+  const { context, log } = createFakeContext({ text: '', lines, termsMarkdown });
+  await replaceTerms(context);
+  const { items, options } = log.reviews[0];
+  assert.equal(log.queries.length, 2, 'one first-pass query and its second pass');
+  assert.ok(log.queries[1].includes('(?-i:'));
+  // "Docs" inside the correct "Google Docs" is not proposed, "Docs" on its own is. The shielded match used a slot of
+  // the 1000-match window, so 998 Marknode lines follow, and more may remain.
+  assert.deepEqual(items.slice(0, 2).map((item) => [item.replacement, item.range]), [['documents', range(0, 25, 29)], ['MarkNode', range(1, 0, 8)]]);
+  assert.equal(items.length, 999);
+  assert.equal(options.note, 'Showing the first 1000; run again for the rest');
+});
+
+test('1500 wrong spellings: run again reviews the remaining 500 with no note, then nothing is left', async () => {
+  const lines = createLines(1500, 'Marknode');
+  const runs = [];
+  for (let run = 1; run <= 3; run++) {
+    const { context, log } = createFakeContext({ text: '', lines });
+    await replaceTerms(context);
+    runs.push(log);
+  }
+  assert.equal(runs[0].reviews[0].items.length, 1000);
+  assert.equal(runs[0].reviews[0].options.note, 'Showing the first 1000; run again for the rest');
+  assert.equal(runs[1].reviews[0].items.length, 500);
+  assert.equal(runs[1].reviews[0].options.note, undefined);
+  assert.deepEqual(runs[2].toasts, ['No terms to replace']);
+  assert.ok(lines.every((line) => line === 'MarkNode'));
+});
+
+test('1000 correct spellings then 5 wrong ones review exactly the 5', async () => {
+  const lines = [...createLines(1000, 'MarkNode'), ...createLines(5, 'Marknode')];
+  const { context, log } = createFakeContext({ text: '', lines });
+  await replaceTerms(context);
+  assert.deepEqual(log.reviews[0].items.map((item) => item.range.start.line), [1000, 1001, 1002, 1003, 1004]);
+  assert.equal(log.reviews[0].options.note, undefined);
+});
+
+test('a replacement too long for the exclusion form leaves the window full of correct text and says so', async () => {
+  // 40 letters: its exclusion group is over 1 KiB (29 or more cased letters), so the plain spelling is searched again.
+  const termsMarkdown = dictionary([['A'.repeat(40), 'a'.repeat(40)]]);
+  const lines = [...createLines(1000, 'a'.repeat(40)), ...createLines(5, 'A'.repeat(40))];
+  const { context, log } = createFakeContext({ text: '', lines, termsMarkdown });
+  await replaceTerms(context);
+  assert.equal(log.reviews.length, 0);
+  assert.deepEqual(log.toasts, [TOO_MANY_CORRECT_MESSAGE]);
+});
+
+test('28 cased letters still fit the exclusion form; 29 do not', async () => {
+  for (const [letters, fits] of [[28, true], [29, false]]) {
+    const termsMarkdown = dictionary([['A'.repeat(letters), 'a'.repeat(letters)]]);
+    const lines = [...createLines(1000, 'a'.repeat(letters)), ...createLines(5, 'A'.repeat(letters))];
+    const { context, log } = createFakeContext({ text: '', lines, termsMarkdown });
+    await replaceTerms(context);
+    assert.equal(log.reviews.length, fits ? 1 : 0, `${letters} letters`);
+  }
+});
+
+test('with a truncated query the list is the first changes in document order, not later matches of other queries', async () => {
+  // The window of the first query ends at line 999. Line 1200 holds a change it never saw, so "Zeta" at line 1300 is not next.
+  const termsMarkdown = dictionary([['A'.repeat(40), 'a'.repeat(40)], ['Zeta', 'ZETA', 'yes']]);
+  const lines = createLines(1400, 'a'.repeat(40));
+  lines.splice(500, 5, ...createLines(5, 'A'.repeat(40)));
+  lines[1200] = 'A'.repeat(40);
+  lines[1300] = 'Zeta';
+  const { context, log } = createFakeContext({ text: '', lines, termsMarkdown });
+  await replaceTerms(context);
+  assert.deepEqual(log.reviews[0].items.map((item) => item.range.start.line), [500, 501, 502, 503, 504]);
+  assert.equal(log.reviews[0].options.note, 'Showing the first 1000; run again for the rest');
+});
+
+test('the exclusion form does not add a case variant that does not fold to the letter (dotless i)', async () => {
+  const termsMarkdown = dictionary([['xıx', 'xıx']]);
+  const lines = [...createLines(1000, 'xıx'), 'xıX'];
+  const { context, log } = createFakeContext({ text: '', lines, termsMarkdown });
+  await replaceTerms(context);
+  assert.deepEqual(log.queries[1], '((?-i:X)ıx|(?-i:xıX))');
+  assert.deepEqual(log.reviews[0].items.map((item) => item.range.start.line), [1000]);
+});
+
+test('Find next term selects text that is already correct', async () => {
+  const { context, log } = createFakeContext({ text: 'MarkNode and GitHub\nMarknode', selection: null });
+  await findNextTerm(context);
+  assert.deepEqual(log.selects, [range(0, 0, 8)]);
+});
+
+test('Find next term finds text that is already correct and wraps over it', async () => {
+  const { context, log } = createFakeContext({ text: 'MarkNode and GitHub', selection: { range: range(0, 13, 19), text: 'GitHub' } });
+  await findNextTerm(context);
+  assert.deepEqual(log.selects, [range(0, 0, 8)]);
+  assert.equal(log.toasts.length, 0);
+});
+
+test('Find next term does not skip over matches a truncated query did not see', async () => {
+  const termsMarkdown = dictionary([['Marknode', 'MarkNode'], ['Zeta', 'ZETA', 'yes']]);
+  const lines = [...createLines(1200, 'Marknode'), 'Zeta'];
+  const { context, log } = createFakeContext({ text: '', lines, termsMarkdown, selection: { range: range(998, 0, 8), text: 'Marknode' } });
+  await findNextTerm(context);
+  assert.deepEqual(log.selects, [range(999, 0, 8)]);
+  const past = createFakeContext({ text: '', lines, termsMarkdown, selection: { range: range(999, 0, 8), text: 'Marknode' } });
+  await findNextTerm(past.context);
+  // Line 1200 ("Zeta") is later than the last match the truncated query saw, so it is not offered; the list wraps.
+  assert.deepEqual(past.log.selects, [range(0, 0, 8)]);
+});
+
+/** A dictionary of `count` spellings that each fill a query of their own (about 900 bytes), the first ones matching `matchingText`. */
+function bigSpellingDictionary(count, extraRows = []) {
+  const rows = Array.from({ length: count }, (_, index) => [`${String(index).padStart(3, '0')}${'w'.repeat(900)}`, `R${index}`]);
+  return dictionary([...rows, ...extraRows]);
+}
+
+test('Replace terms makes at most 200 calls: 198 queries plus the review and the write are allowed, 199 are refused', async () => {
+  const fits = createFakeContext({ text: `000${'w'.repeat(900)}`, termsMarkdown: bigSpellingDictionary(198) });
+  await replaceTerms(fits.context);
+  assert.equal(fits.log.queries.length, 198);
+  assert.equal(fits.log.calls, 200);
+  assert.equal(fits.log.replaceCalls.length, 1);
+
+  const refused = createFakeContext({ text: 'x', termsMarkdown: bigSpellingDictionary(199) });
+  await assert.rejects(replaceTerms(refused.context), /needs 199 searches, but a run can make at most 198/);
+  assert.equal(refused.log.calls, 0);
+});
+
+test('Find next term makes at most 200 calls: 199 queries plus the selection are allowed, 200 are refused', async () => {
+  const fits = createFakeContext({ text: `000${'w'.repeat(900)}`, termsMarkdown: bigSpellingDictionary(199) });
+  await findNextTerm(fits.context);
+  assert.equal(fits.log.calls, 200);
+  assert.equal(fits.log.selects.length, 1);
+
+  const refused = createFakeContext({ text: 'x', termsMarkdown: bigSpellingDictionary(200) });
+  await assert.rejects(findNextTerm(refused.context), /needs 200 searches, but a run can make at most 199/);
+  assert.equal(refused.log.calls, 0);
+});
+
+test('the second pass runs only when it fits the budget left after the review and the write', async () => {
+  // The Marknode spelling joins the last big query; its exclusion form no longer fits there, so the second pass needs 2 queries.
+  const lines = [...createLines(1000, 'MarkNode'), ...createLines(5, 'Marknode')];
+  const fitsCase = createFakeContext({ text: '', lines: [...lines], termsMarkdown: bigSpellingDictionary(196, [['Marknode', 'MarkNode']]) });
+  await replaceTerms(fitsCase.context);
+  assert.equal(fitsCase.log.queries.length, 196 + 2);
+  assert.equal(fitsCase.log.calls, 196 + 2 + 2);
+  assert.equal(fitsCase.log.reviews[0].items.length, 5);
+
+  const tooTight = createFakeContext({ text: '', lines: [...lines], termsMarkdown: bigSpellingDictionary(197, [['Marknode', 'MarkNode']]) });
+  await replaceTerms(tooTight.context);
+  assert.equal(tooTight.log.queries.length, 197, 'no second pass');
+  assert.equal(tooTight.log.reviews.length, 0);
+  assert.deepEqual(tooTight.log.toasts, [TOO_MANY_CORRECT_MESSAGE]);
+});
+
+test('a dictionary whose every spelling is its replacement searches and finds nothing to replace', async () => {
+  const termsMarkdown = dictionary([['email', 'email', 'yes'], ['42', '42']]);
+  const { context, log } = createFakeContext({ text: 'email 42', termsMarkdown });
+  await replaceTerms(context);
+  assert.deepEqual(log.toasts, ['No terms to replace']);
 });
 
 test('the case-insensitive fake keeps (?-i:) groups exact', () => {

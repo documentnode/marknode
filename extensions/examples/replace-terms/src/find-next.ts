@@ -1,9 +1,9 @@
 import type { Context } from 'marknode';
-import { buildQueries, collectMatches, comparePositions, loadTerms } from './terms';
+import { FIND_NEXT_CALLS_BESIDES_SEARCHES, buildQueries, comparePositions, findTermMatches, loadTerms } from './terms';
 
 export default async function (context: Context): Promise<void> {
-  const queries = buildQueries(loadTerms(context.extension));
-  const { matches } = collectMatches(context.doc, queries);
+  const queries = buildQueries(loadTerms(context.extension), FIND_NEXT_CALLS_BESIDES_SEARCHES);
+  const { matches } = findTermMatches(context.doc, queries);
   if (matches.length === 0) {
     context.ui.toast('No terms found');
     return;

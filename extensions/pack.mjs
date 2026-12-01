@@ -7,7 +7,7 @@
 //   - `products` is omitted when it equals ["marknode"];
 //   - `description` and `author` are omitted when absent;
 //   - `contributes.commands`, `menus`, `templates`, `mindThemes` and `previewStyles` are omitted
-//     when empty; `contributes` itself is always written.
+//     when empty; `contributes` itself is required and always written.
 // Unknown manifest keys are refused (the app uses deny_unknown_fields), and so is a manifest that
 // `Manifest::validate` refuses for a Package origin (see `validateManifest`). A `null` description or
 // author is read as absent, as serde reads `Option`. Object keys are sorted
@@ -77,43 +77,63 @@ function refuseDuplicates(values, describe) {
 }
 
 /**
- * Throws when the app's `Manifest::validate` (manifest.rs) would refuse `manifest` for a Package origin, with
- * `filePaths` the package's files: id and reserved publishers, name, semantic versions, products, permissions,
- * commands (id characters, duplicates, title, script path and presence), menus (ids, commands named, duplicates)
- * and template, theme and style paths. Not mirrored: the `personal.` exception for the exact packed form of a
- * one-file extension (a package folder is never that, so `personal.` ids are refused), and the folder-named-after-id
- * rule of the app's folder reader.
+ * The types serde checks when the app parses `manifest.json` (`Manifest::parse`): required strings and arrays, the
+ * semantic versions, and the required `contributes` object. This is the only place `packPackageFolder` checks them, so
+ * the functions after it can rely on them. Duplicate keys of `contributes.menus` are refused by the app too, but
+ * `JSON.parse` has already merged them by the time a manifest reaches this file, so they cannot be seen here.
  */
-export function validateManifest(manifest, filePaths) {
+function validateManifestTypes(manifest) {
   for (const key of ['id', 'name', 'version', 'minAppVersion']) {
     if (typeof manifest[key] !== 'string') throw new Error(`manifest.json: \`${key}\` must be a string`);
   }
   for (const key of ['description', 'author']) {
     if (manifest[key] !== undefined && manifest[key] !== null && typeof manifest[key] !== 'string') throw new Error(`manifest.json: \`${key}\` must be a string`);
   }
-  const idParts = manifest.id.split('.');
-  if (idParts.length !== 2 || !idParts.every((part) => ID_PART.test(part))) {
-    throw new Error(`manifest.json: id \`${manifest.id}\` is invalid; expected \`<publisher>.<name>\` using lowercase letters, digits and \`-\``);
-  }
-  if (RESERVED_PUBLISHERS.includes(idParts[0])) throw new Error(`manifest.json: id \`${manifest.id}\` uses the reserved publisher \`${idParts[0]}\``);
-  if (manifest.name.trim() === '') throw new Error('manifest.json: `name` must not be empty');
   for (const key of ['version', 'minAppVersion']) {
     if (!SEMVER.test(manifest[key])) throw new Error(`manifest.json: \`${manifest[key]}\` is not a semantic version (\`${key}\`)`);
   }
+  requireStringArray(manifest.products ?? ['marknode'], '`products`');
+  requireStringArray(manifest.permissions, '`permissions`');
+  if (manifest.contributes === null || typeof manifest.contributes !== 'object' || Array.isArray(manifest.contributes)) {
+    throw new Error('manifest.json: `contributes` is required and must be an object');
+  }
+}
+
+/** `validate_id` and `validate_publisher` of manifest.rs: `<publisher>.<name>`, and the reserved publishers. */
+function validatePublisher(id) {
+  const idParts = id.split('.');
+  if (idParts.length !== 2 || !idParts.every((part) => ID_PART.test(part))) {
+    throw new Error(`manifest.json: id \`${id}\` is invalid; expected \`<publisher>.<name>\` using lowercase letters, digits and \`-\``);
+  }
+  if (RESERVED_PUBLISHERS.includes(idParts[0])) throw new Error(`manifest.json: id \`${id}\` uses the reserved publisher \`${idParts[0]}\``);
+}
+
+/** `validate_products` of manifest.rs, with the products' names. */
+function validateProducts(manifest) {
   const products = manifest.products ?? ['marknode'];
-  requireStringArray(products, '`products`');
   if (products.length === 0) throw new Error('manifest.json: `products` must not be empty');
   for (const product of products) {
     if (!PRODUCT_NAMES.includes(product)) throw new Error(`manifest.json: unknown product \`${product}\``);
   }
   refuseDuplicates(products, (product) => `product \`${product}\``);
-  requireStringArray(manifest.permissions, '`permissions`');
+}
+
+function validatePermissions(manifest) {
   for (const permission of manifest.permissions) {
     if (!PERMISSION_NAMES.includes(permission)) throw new Error(`manifest.json: unknown permission \`${permission}\``);
   }
   refuseDuplicates(manifest.permissions, (permission) => `permission \`${permission}\``);
+}
 
-  const contributes = manifest.contributes ?? {};
+/** `check_contribution_path` of manifest.rs: an allowed package path, in the folder and of the type of its kind, and present. */
+function checkContributionPath(label, folder, extension, path, filePaths) {
+  if (!isAllowedPackagePath(path)) throw new Error(`manifest.json: file path \`${path}\` is not allowed`);
+  if (!isInFolderFor(path, folder, extension)) throw new Error(`manifest.json: ${label} \`${path}\` must be ${folder}/<name>.${extension}`);
+  if (!filePaths.includes(path)) throw new Error(`manifest.json: ${label} \`${path}\` is missing from the package files`);
+}
+
+/** `validate_contributes` of manifest.rs: commands (with their script paths), menus, then the typed path lists. */
+function validateContributes(contributes, filePaths) {
   const commands = contributes.commands ?? [];
   if (!Array.isArray(commands)) throw new Error('manifest.json: `contributes.commands` must be an array');
   const commandIds = [];
@@ -125,6 +145,7 @@ export function validateManifest(manifest, filePaths) {
     if (commandIds.includes(command.id)) throw new Error(`manifest.json: command id \`${command.id}\` is used more than once`);
     commandIds.push(command.id);
     if (command.title.trim() === '') throw new Error(`manifest.json: command \`${command.id}\` has an empty title`);
+    checkContributionPath('script', 'scripts', 'js', command.script, filePaths);
   }
   const menus = contributes.menus ?? {};
   if (menus === null || typeof menus !== 'object' || Array.isArray(menus)) throw new Error('manifest.json: `contributes.menus` must be an object');
@@ -136,31 +157,38 @@ export function validateManifest(manifest, filePaths) {
     }
     refuseDuplicates(menuCommands, (commandId) => `command \`${commandId}\` in menu \`${menuId}\``);
   }
-  const contributions = [
-    ['script', 'scripts', 'js', commands.map((command) => command.script)],
+  const typedPaths = [
     ['template', 'templates', 'md', contributes.templates ?? []],
     ['mind theme', 'themes', 'json', contributes.mindThemes ?? []],
     ['preview style', 'styles', 'css', contributes.previewStyles ?? []],
   ];
-  for (const [label, folder, extension, paths] of contributions) {
+  for (const [label, folder, extension, paths] of typedPaths) {
     requireStringArray(paths, `the ${label} paths`);
-    if (label !== 'script') refuseDuplicates(paths, (path) => `${label} \`${path}\``);
-    for (const path of paths) {
-      if (!isAllowedPackagePath(path)) throw new Error(`manifest.json: file path \`${path}\` is not allowed`);
-      if (!isInFolderFor(path, folder, extension)) throw new Error(`manifest.json: ${label} \`${path}\` must be ${folder}/<name>.${extension}`);
-      if (!filePaths.includes(path)) throw new Error(`manifest.json: ${label} \`${path}\` is missing from the package files`);
-    }
+    refuseDuplicates(paths, (path) => `${label} \`${path}\``);
+    for (const path of paths) checkContributionPath(label, folder, extension, path, filePaths);
   }
 }
 
-/** The manifest as the app serialises it back: defaults and empty contributions omitted. */
+/**
+ * Throws when the app's `Manifest::validate` (manifest.rs) would refuse `manifest` for a Package origin, with
+ * `filePaths` the package's files: the serde types (`validateManifestTypes`), id and reserved publishers, name,
+ * products, permissions, and contributions (commands, menus, template, theme and style paths). Not mirrored: the
+ * `personal.` exception for the exact packed form of a one-file extension (a package folder is never that, so
+ * `personal.` ids are refused), and the folder-named-after-id rule of the app's folder reader.
+ */
+export function validateManifest(manifest, filePaths) {
+  validateManifestTypes(manifest);
+  validatePublisher(manifest.id);
+  if (manifest.name.trim() === '') throw new Error('manifest.json: `name` must not be empty');
+  validateProducts(manifest);
+  validatePermissions(manifest);
+  validateContributes(manifest.contributes, filePaths);
+}
+
+/** The manifest as the app serialises it back: defaults and empty contributions omitted. `validateManifest` must have accepted it. */
 export function normaliseManifest(manifest) {
   refuseUnknownKeys(manifest, MANIFEST_KEYS, 'manifest.json');
-  for (const key of ['id', 'name', 'version', 'minAppVersion']) {
-    if (typeof manifest[key] !== 'string') throw new Error(`manifest.json: \`${key}\` must be a string`);
-  }
-  if (!Array.isArray(manifest.permissions)) throw new Error('manifest.json: `permissions` must be an array');
-  const contributes = manifest.contributes ?? {};
+  const contributes = manifest.contributes;
   refuseUnknownKeys(contributes, CONTRIBUTES_KEYS, 'manifest.json contributes');
   const normalisedContributes = {};
   const commands = contributes.commands ?? [];

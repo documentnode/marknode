@@ -224,38 +224,56 @@ a dictionary after the user has reviewed each change, and selects the next term.
   `extension.readTable('terms.md')`; a user edits it with **Data → Open** in the Extensions section,
   and the next run uses it. Without a `Find` and `Replace with` table the commands throw "The
   dictionary data/terms.md has no table with Find and Replace with columns".
-- **Few `find` calls.** A run may make 200 operation calls and a `find` query is at most 1,024
-  bytes, so `buildQueries` combines the spellings of each case class (`caseSensitive` false or true),
-  longest first, as `(spelling1)|(spelling2)|…`, escaped for the Rust `regex` syntax and cut into
-  queries of at most 1 KiB. The call uses `regex: true, wholeWord: true, skip: 'code'`, and
-  `groups.byIndex` tells which spelling, hence which term, matched. About one call per kibibyte of
-  spellings; a dictionary that needs more than 199 queries (one operation is left for the write) is
-  refused with a message. Whole-word matching means a spelling that starts or ends with punctuation
-  (`C++`, `.NET`) never matches.
-- **Text that is already correct is never searched for.** `doc.find` returns only the first 1,000
-  matches and has no offset, so a match that needs no change would crowd out the ones that do.
-  A case-sensitive spelling that is its replacement is left out of the queries. A case-insensitive
-  spelling that is its replacement up to case (`Marknode` for `MarkNode`) becomes the group of every
-  case variant of the replacement except the replacement itself, written with inline flags: for each
-  position where the replacement's character has another case, `(?-i:<exact prefix><other case>)`
-  followed by the rest under the query's case-insensitive flag. If that form would not fit in 1 KiB
-  (a replacement of roughly 50 or more letters) the plain spelling is searched instead and the
-  matches equal to the replacement are dropped afterwards, so such a term can still crowd out others
-  past 1,000 matches. Characters whose case folding goes beyond `toLowerCase` and `toUpperCase` (the
-  Kelvin sign for `k`) are not found by the variant form.
-- **Replace terms** (`src/replace.ts`) calls `collectMatches` over the target's section (`node:
-  context.target`) or the whole document, drops matches overlapping an earlier one (which
-  `ui.review` refuses), reviews the rest with
+- **Few `find` calls.** A run may make 200 operation calls (every `doc.*` and `ui.*` call counts,
+  `extension.*` reads do not) and a `find` query is at most 1,024 bytes, so `buildQueries` combines
+  the spellings of each case class (`caseSensitive` false or true), longest first, as
+  `(spelling1)|(spelling2)|…`, escaped for the Rust `regex` syntax and cut into queries of at most
+  1 KiB. The call uses `regex: true, wholeWord: true, skip: 'code'`, and `groups.byIndex` tells which
+  spelling, hence which term, matched. About one call per kibibyte of spellings: 400 spellings of
+  about 20 bytes take a handful of calls. Replace terms also makes a `ui.review` and a
+  `doc.replaceText` call, so it refuses a dictionary that needs more than 198 queries (Find next term,
+  with its one `ui.select`, more than 199) with a message. Whole-word matching means a spelling that
+  starts or ends with punctuation matches only where it is glued to a word character (`.NET` inside
+  `ASP.NET`, `C++` inside `C++11`); avoid such spellings.
+- **Longer correct text shields a shorter spelling.** The matches of all queries are merged in
+  document order and a match overlapping an earlier or longer one is dropped before anything else, so
+  the correct `Google Docs` (a spelling of its own row, or an identity row such as `Google Docs` →
+  `Google Docs`) keeps a row for `Docs` from proposing a change inside it. Only then are matches
+  equal to their replacement dropped.
+- **Run again for the rest.** `doc.find` returns only the first 1,000 matches and has no offset, so
+  text that is already correct could fill that window and hide the changes behind it. When a query
+  comes back `truncated`, Replace terms searches it again with the correct text left out, if the
+  run's call budget has room for the extra queries, the review and the write:
+  - a case-sensitive spelling that is its replacement is dropped;
+  - a case-insensitive spelling that is its replacement up to case (`Marknode` for `MarkNode`)
+    becomes the group of every case variant of the replacement except the replacement itself,
+    written with inline flags: for each position where the replacement's character has another
+    case, `(?-i:<exact prefix><other case>)` followed by the rest under the query's
+    case-insensitive flag. It costs about `n × (n + 7)` bytes for `n` letters, so it fits in 1 KiB
+    up to 28 cased letters; a longer replacement keeps its plain spelling, and the window can still
+    fill with correct text. Characters whose case folding goes beyond `toLowerCase` and
+    `toUpperCase` (the Kelvin sign for `k`, the long `ſ` for `s`, the final `ς` for `σ`) are not
+    found by the variant form; it never matches the replacement itself.
+  - Correct text left out of a query no longer shields a shorter spelling inside it, so the second
+    pass restores that: using the `before` and `after` of each match (up to 40 UTF-16 units of its
+    line on each side), every whole-word occurrence of a left-out replacement overlapping the match
+    is treated as a match of its own. It sees only what lies within that context; a left-out
+    replacement longer than the context is not recognised.
+  The result is cut at the earliest last match of a query that is still truncated, so it is the
+  first changes in document order, and the review carries the note. When no change is left but a
+  query is still truncated (a long replacement, or no budget for the second pass) Replace terms says
+  so instead of "No terms to replace": run it on a smaller section.
+- **Replace terms** (`src/replace.ts`) calls `collectChanges` over the target's section (`node:
+  context.target`) or the whole document: it merges the matches, drops those overlapping an earlier
+  one (which `ui.review` refuses) and those equal to their replacement, reviews the rest with
   `ui.review(items, { title: 'Replace terms', applyLabel: 'Replace', note })` where each item is
   `{ range, replacement, label: replacement, detail: note }`, and writes the accepted items with one
-  `doc.replaceText`. Every match is a change, so the 1,000 limit counts changes: past 1,000 it
-  reviews the first 1,000 and sets `note` to "Showing the first 1000; run again for the rest", and
-  running it again reviews the rest.
-- **Find next term** (`src/find-next.ts`) uses the same queries, so it moves between the terms that
-  still need changing. It selects the first match that starts at or after the end of
-  `selection.range` (the document start when `selection` is `null`), else the first match of the
-  document, with `ui.select(match.range)`. It sees the first 1,000 changes: past the 1,000th it
-  wraps to the first. It writes nothing.
+  `doc.replaceText`. Past 1,000 changes it reviews the first 1,000 and sets `note` to "Showing the
+  first 1000; run again for the rest"; running it again reviews the rest.
+- **Find next term** (`src/find-next.ts`) uses the first-pass queries only, so it selects text that is
+  already correct as well: the first match that starts at or after the end of `selection.range` (the
+  document start when `selection` is `null`), else the first match of the document, with
+  `ui.select(match.range)`, among the first 1,000 matches. It writes nothing.
 
 ## Permissions and approval
 
@@ -289,7 +307,7 @@ document is unchanged.
 |---|---|
 | Script time | 5 s (time waiting in `ui.prompt`, `ui.pick` or `ui.review` is not counted) |
 | Script memory | 64 MiB |
-| Operation calls (`doc.*`) | 200 per run (`extension.*` reads are not counted) |
+| Operation calls | 200 per run: every `doc.*` and `ui.*` call counts (`ui.toast` and `ui.select` too); `extension.readData` and `extension.readTable` do not |
 | Markdown inserted | 1 MiB in total per run |
 | Package size | 256 KiB |
 | `ui.prompt` fields | 20 |

@@ -53,7 +53,7 @@ Exercises: `pack.mjs`, the app's `extensions::package::Package`.
 
 1. In the throwaway docstr-app worktree add `src-tauri/tests/probe_pack_tmp.rs` that, for each of the two files, calls
    `Package::parse(&bytes, ExtensionOrigin::Package)` and asserts `hash() == sha256(bytes)`, `canonical_bytes() == bytes`, `check_size()` ok.
-2. `cd src-tauri && cargo test --features marknode --test probe_pack_tmp -- --nocapture`.
+2. `cd src-tauri && cargo test --features extensions --test probe_pack_tmp -- --nocapture`.
    Expected: passes; the printed hash equals `shasum -a 256` of each file; files hold exactly the manifest scripts and `data/terms.md`.
 
 ### 4. Scripts in the real script host with the real `find`
@@ -69,7 +69,7 @@ Exercises: `scripts/replace.js`, `scripts/find-next.js`, `data/terms.md`.
    Expected: `find` never errors; Replace terms offers MarkNode/GitHub/email (code fence and `E-MAIL` untouched), one `replaceText`;
    a target limits to its section; Find next term moves, wraps, and toasts "No terms found"; a table-less dictionary throws
    "The dictionary data/terms.md has no table with Find and Replace with columns"; 1200 matches review 1000 with the note;
-   400 spellings take 6 `find` calls; 1,500 wrong spellings take two runs (1,000 then 500) and a third finds nothing.
+   400 spellings take 6 `find` calls; 1,500 wrong spellings take two runs (1,000 then 500) and a third finds nothing; `Google Docs` correct text keeps `Docs` from being proposed inside it, also when the second pass runs.
 
 ### 5. In the app (manual; not run unattended)
 
@@ -78,9 +78,10 @@ Start at: MarkNode (2.3.0+) on an isolated data directory with a document contai
 1. **Tools > Templates & Extensions… > Extensions > Import…**, choose `example.replace-terms.mnext`. Expected: the preview names "Replace terms", lists both commands (**Replace terms**, **Find next term**) and the permissions `doc.read` and `doc.write`; **Install** succeeds.
 2. In the editor type `/` and choose **Replace terms**. Expected: a review titled "Replace terms" lists each change (label = replacement, detail = note), apply button "Replace".
 3. Press **Replace**. Expected: all accepted text replaced; one Undo reverts all.
-4. Run **Find next term** from the command picker (typing `/` replaces a selected term, so after the first run use the picker or **Run Again**) repeatedly. Expected: each term that still needs changing is selected in turn, wrapping after the last; text already correct (`MarkNode`, `GitHub`) is skipped; with no terms, toast "No terms found".
+4. Run **Find next term** from the command picker (typing `/` replaces a selected term, so after the first run use the picker or **Run Again**) repeatedly. Expected: each term is selected in turn, text already correct (`MarkNode`, `GitHub`) included, wrapping after the last; with no terms, toast "No terms found".
 5. Run again for the rest: paste 1,500 lines of `Marknode`, run **Replace terms** and press **Replace**. Expected: the first review lists 1,000 changes with the note "Showing the first 1000; run again for the rest". Run it again. Expected: 500 changes, no note; after **Replace**, a third run toasts "No terms to replace".
-6. **Data > terms.md > Open**, delete the table, save, run either command. Expected: failure message "The dictionary data/terms.md has no table with Find and Replace with columns".
+6. Nested terms: add rows `google docs; Google docs` → `Google Docs` and `Docs` → `documents` to `terms.md`, and type `Open Google Docs and the Docs folder.` Run **Replace terms**. Expected: one change, the second `Docs`; the `Docs` inside `Google Docs` is not offered.
+7. **Data > terms.md > Open**, delete the table, save, run either command. Expected: failure message "The dictionary data/terms.md has no table with Find and Replace with columns".
 
 ## Cleanup
 
