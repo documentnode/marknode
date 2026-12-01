@@ -18,6 +18,11 @@ export interface QueryEntry {
   group: string;
   /** UTF-8 bytes of the plain escaped spelling: orders the alternation longest spelling first. */
   plainBytes: number;
+  /**
+   * True for the replacement of an ignore-case row searched as an implicit spelling of that row (Replace terms): its
+   * match is proposed only where a spelling of the row lies inside it, else it is correct text up to case.
+   */
+  isImplicitReplacement: boolean;
 }
 
 /** One `find` query: the spellings of several terms combined, one capture group per spelling. */
@@ -160,9 +165,9 @@ function describeSpelling(spelling: string): string {
 }
 
 /** The plain entry of a spelling: its escaped text as one capture group. */
-function buildPlainEntry(term: Term, spelling: string): QueryEntry {
+function buildPlainEntry(term: Term, spelling: string, isImplicitReplacement: boolean): QueryEntry {
   const group = `(${escapeForRustRegex(spelling)})`;
-  return { term, spelling, group, plainBytes: utf8Length(group) };
+  return { term, spelling, group, plainBytes: utf8Length(group), isImplicitReplacement };
 }
 
 /** True when `text` begins or ends with a character that is not a word character: `doc.find`'s whole-word option never matches it standing alone. */
@@ -177,11 +182,11 @@ function hasNonWordEdge(text: string): boolean {
  * only at an edge that is a word character: `(\.NET\b)`, `(\bYahoo!)`, `(\bC\#)`. `plainBytes` leaves the `\b` out, so
  * the alternation orders these as it orders plain spellings.
  */
-function buildEdgeReplacementEntry(term: Term): QueryEntry {
+function buildEdgeReplacementEntry(term: Term, isImplicitReplacement: boolean): QueryEntry {
   const characters = [...term.replacement];
   const escaped = escapeForRustRegex(term.replacement);
   const group = `(${isWordCharacter(characters[0]) ? '\\b' : ''}${escaped}${isWordCharacter(characters[characters.length - 1]) ? '\\b' : ''})`;
-  return { term, spelling: term.replacement, group, plainBytes: utf8Length(`(${escaped})`) };
+  return { term, spelling: term.replacement, group, plainBytes: utf8Length(`(${escaped})`), isImplicitReplacement };
 }
 
 /**
@@ -191,16 +196,19 @@ function buildEdgeReplacementEntry(term: Term): QueryEntry {
  * shields (and is only recognised) with these entries: a whole-word search of it matches nowhere but glued to a word
  * character, so `NET` → `.NET` would be proposed again in every `.NET` it has produced (`..NET`). Never for a spelling:
  * a spelling is searched whole-word. In the ignore-case class the entry is an implicit spelling of its row (`.Net` is
- * matched and proposed as `.NET`, as `NET` of `ASP.NET` would be), searched without regard to case like the row's spellings.
+ * matched and proposed as `.NET`, as `NET` of `ASP.NET` would be, but only where a spelling of the row lies inside it: see
+ * `isCorrectUpToCase`), searched without regard to case like the row's spellings. `withExactEntryInMatchCase` adds the
+ * replacements of ignore-case rows, exact, to the match-case class (see `buildQueries`).
  */
-function buildEdgeReplacementEntries(terms: readonly Term[], caseSensitive: boolean): QueryEntry[] {
+function buildEdgeReplacementEntries(terms: readonly Term[], caseSensitive: boolean, withExactEntryInMatchCase: ReadonlySet<Term> = new Set()): QueryEntry[] {
   const entries: QueryEntry[] = [];
   const keysSeen = new Set<string>();
   for (const term of terms) {
     const key = caseSensitive ? term.replacement : term.replacement.toLowerCase();
-    if (term.matchCase === caseSensitive && hasNonWordEdge(term.replacement) && !keysSeen.has(key)) {
+    const isEntered = term.matchCase === caseSensitive || (caseSensitive && withExactEntryInMatchCase.has(term));
+    if (isEntered && hasNonWordEdge(term.replacement) && !keysSeen.has(key)) {
       keysSeen.add(key);
-      const entry = buildEdgeReplacementEntry(term);
+      const entry = buildEdgeReplacementEntry(term, !caseSensitive);
       if (utf8Length(entry.group) <= MAX_QUERY_BYTES) {
         entries.push(entry);
       }
@@ -254,8 +262,9 @@ const NO_REPLACEMENT_ENTRY_RULES: ReplacementEntryRules = { withoutImplicitSpell
  * same row stays: the row wins either way). With `shieldReplacements` (Replace terms), each row's replacement is
  * added last to the class of its row as an entry of its own, so correct text such as `Node.js` shields a spelling
  * starting inside it (`Node`) the way a spelling of its own would. In the ignore-case class it is an implicit spelling
- * of the row: a case variant of it (`node.js`) is matched whole and proposed as the replacement, instead of being
- * searched for its inner spelling (`Node.js` → `Node.js.js`); in the match-case class it is exact. One over the query
+ * of the row: a case variant of it (`node.js`) is matched whole, instead of being searched for its inner spelling
+ * (`Node.js` → `Node.js.js`), and proposed as the replacement when a spelling of the row lies inside it (see
+ * `FoundMatch.isCorrectUpToCase`); in the match-case class it is exact. One over the query
  * limit is left out, and so is one that `rules` leaves out (see `buildQueries`). A replacement with a non-word edge is
  * not added here: see `buildEdgeReplacementEntries`.
  */
@@ -263,7 +272,7 @@ function buildEntriesOfCaseClass(terms: readonly Term[], caseSensitive: boolean,
   const entries: QueryEntry[] = [];
   const firstTermByKey = new Map<string, Term>();
   const spellingsSeen = new Set<string>();
-  const addEntry = (term: Term, spelling: string): void => {
+  const addEntry = (term: Term, spelling: string, isImplicitReplacement: boolean): void => {
     const key = caseSensitive ? spelling : spelling.toLowerCase();
     const firstTerm = firstTermByKey.get(key);
     if ((firstTerm !== undefined && firstTerm !== term) || spellingsSeen.has(spelling)) {
@@ -271,11 +280,11 @@ function buildEntriesOfCaseClass(terms: readonly Term[], caseSensitive: boolean,
     }
     firstTermByKey.set(key, term);
     spellingsSeen.add(spelling);
-    entries.push(buildPlainEntry(term, spelling));
+    entries.push(buildPlainEntry(term, spelling, isImplicitReplacement));
   };
   for (const term of terms) {
     if (term.matchCase === caseSensitive) {
-      term.spellings.forEach((spelling) => addEntry(term, spelling));
+      term.spellings.forEach((spelling) => addEntry(term, spelling, false));
     }
   }
   for (const entry of entries) {
@@ -287,7 +296,7 @@ function buildEntriesOfCaseClass(terms: readonly Term[], caseSensitive: boolean,
     for (const term of terms) {
       const isEntered = caseSensitive ? term.matchCase || rules.withExactEntryInMatchCase.has(term) : !term.matchCase && !rules.withoutImplicitSpelling.has(term);
       if (isEntered && !hasNonWordEdge(term.replacement) && utf8Length(`(${escapeForRustRegex(term.replacement)})`) <= MAX_QUERY_BYTES) {
-        addEntry(term, term.replacement);
+        addEntry(term, term.replacement, !caseSensitive);
       }
     }
   }
@@ -309,10 +318,12 @@ function toSearchedSpellings(entries: readonly QueryEntry[], caseSensitive: bool
  * The replacement of an ignore-case row (Replace terms) is an implicit spelling in the ignore-case class, except when a
  * spelling of the same row already matches it up to case (`Marknode` for `MarkNode`): that match shields it (overlaps
  * are resolved before correct text is dropped), and an entry would only return each occurrence twice. It is also added,
- * exact, to the match-case class when a spelling can start inside it and end beyond it
- * (`createStartsInsideAndEndsBeyondCheck`, over every spelling and replacement entry): there the exact entry, in the
- * same query as that spelling, makes the search skip over the correct text, and without it a match-case spelling would
- * match inside it and consume what follows.
+ * exact, to the match-case class (and, for a replacement with a non-word edge, to the match-case edge query) when a
+ * spelling of any query lies inside it (`createContainsSpellingCheck`) or can start inside it and end beyond it
+ * (`createStartsInsideAndEndsBeyondCheck`), over every spelling and replacement entry: the ignore-case entry shields it
+ * only while no earlier spelling of its own query consumes its start, and a match dropped for overlapping an earlier
+ * match still consumes text in its own query, so the exact entry, in a query of its own class, keeps the search from
+ * matching that spelling inside the correct text (and from consuming what follows it).
  */
 function buildQueries(terms: readonly Term[], callsBesidesSearches: number, shieldReplacements: boolean): TermQuery[] {
   const withoutImplicitSpelling = shieldReplacements
@@ -321,17 +332,20 @@ function buildQueries(terms: readonly Term[], callsBesidesSearches: number, shie
   const ignoreCaseEntries = buildEntriesOfCaseClass(terms, false, shieldReplacements, { ...NO_REPLACEMENT_ENTRY_RULES, withoutImplicitSpelling });
   let matchCaseEntries = buildEntriesOfCaseClass(terms, true, shieldReplacements, NO_REPLACEMENT_ENTRY_RULES);
   const ignoreCaseEdgeEntries = shieldReplacements ? buildEdgeReplacementEntries(terms, false) : [];
-  const matchCaseEdgeEntries = shieldReplacements ? buildEdgeReplacementEntries(terms, true) : [];
+  let matchCaseEdgeEntries = shieldReplacements ? buildEdgeReplacementEntries(terms, true) : [];
   if (shieldReplacements) {
-    const startsInsideAndEndsBeyond = createStartsInsideAndEndsBeyondCheck([
+    const searchedSpellings = [
       ...toSearchedSpellings(ignoreCaseEntries, false, true),
       ...toSearchedSpellings(matchCaseEntries, true, true),
       ...toSearchedSpellings(ignoreCaseEdgeEntries, false, false),
       ...toSearchedSpellings(matchCaseEdgeEntries, true, false),
-    ]);
-    const withExactEntryInMatchCase = new Set(terms.filter((term) => !term.matchCase && !hasNonWordEdge(term.replacement) && startsInsideAndEndsBeyond(term.replacement)));
+    ];
+    const startsInsideAndEndsBeyond = createStartsInsideAndEndsBeyondCheck(searchedSpellings);
+    const containsSpelling = createContainsSpellingCheck(searchedSpellings);
+    const withExactEntryInMatchCase = new Set(terms.filter((term) => !term.matchCase && (containsSpelling(term.replacement) || startsInsideAndEndsBeyond(term.replacement))));
     if (withExactEntryInMatchCase.size > 0) {
       matchCaseEntries = buildEntriesOfCaseClass(terms, true, shieldReplacements, { ...NO_REPLACEMENT_ENTRY_RULES, withExactEntryInMatchCase });
+      matchCaseEdgeEntries = buildEdgeReplacementEntries(terms, true, withExactEntryInMatchCase);
     }
   }
   const queries = [
@@ -432,18 +446,12 @@ interface SearchedSpelling {
 }
 
 /**
- * Whether a searched spelling can start at a word boundary strictly inside `text` and end beyond it, for the correct
- * text `text` that the second pass keeps out of its queries. With the correct `Google Docs` left out, the spelling
- * `Docs Editor` would match inside it and consume `Editor`, so `Editor Pro` after it is lost, and shielding of left-out
- * text puts back `Google Docs` but not what that spelling consumed. The spelling must begin with the tail of `text`
- * from that boundary (compared without case for an ignore-case spelling) and be longer than the tail. A spelling of a
- * query that is not whole-word (`buildEdgeReplacementEntries`) may also start before a non-word character that follows
- * a non-word character, as only a word-character edge of it needs a boundary. Covers `text` overlapping itself and
- * overlapping another correct text. Remembered per text.
+ * The searched spellings by the first code unit of the spelling (lower-cased when ignoring case), under the key
+ * `[e]{s|i}<unit>`: `e` for a spelling of a query that is not whole-word, `s` for a case-sensitive one, `i` for an
+ * ignore-case one. A dictionary has hundreds of spellings and the script host is slow at scanning all of them for every
+ * boundary of every replacement.
  */
-function createStartsInsideAndEndsBeyondCheck(searchedSpellings: readonly SearchedSpelling[]): (text: string) => boolean {
-  // Indexed by the first code unit (of the lower-cased spelling when ignoring case): a dictionary has hundreds of spellings
-  // and the script host is slow at scanning all of them for every boundary of every replacement.
+function indexSpellingsByFirstUnit(searchedSpellings: readonly SearchedSpelling[]): Map<string, Array<{ length: number; folded: string }>> {
   const spellingsByFirstUnit = new Map<string, Array<{ length: number; folded: string }>>();
   for (const { spelling, caseSensitive, wholeWord } of searchedSpellings) {
     const folded = caseSensitive ? spelling : spelling.toLowerCase();
@@ -455,6 +463,21 @@ function createStartsInsideAndEndsBeyondCheck(searchedSpellings: readonly Search
       sameKey.push({ length: spelling.length, folded });
     }
   }
+  return spellingsByFirstUnit;
+}
+
+/**
+ * Whether a searched spelling can start at a word boundary strictly inside `text` and end beyond it, for the correct
+ * text `text` that the second pass keeps out of its queries. With the correct `Google Docs` left out, the spelling
+ * `Docs Editor` would match inside it and consume `Editor`, so `Editor Pro` after it is lost, and shielding of left-out
+ * text puts back `Google Docs` but not what that spelling consumed. The spelling must begin with the tail of `text`
+ * from that boundary (compared without case for an ignore-case spelling) and be longer than the tail. A spelling of a
+ * query that is not whole-word (`buildEdgeReplacementEntries`) may also start before a non-word character that follows
+ * a non-word character, as only a word-character edge of it needs a boundary. Covers `text` overlapping itself and
+ * overlapping another correct text. Remembered per text.
+ */
+function createStartsInsideAndEndsBeyondCheck(searchedSpellings: readonly SearchedSpelling[]): (text: string) => boolean {
+  const spellingsByFirstUnit = indexSpellingsByFirstUnit(searchedSpellings);
   const startsWithTail = (key: string, prefix: string, tailLength: number): boolean => (spellingsByFirstUnit.get(key) ?? []).some(({ length, folded }) => length > tailLength && folded.startsWith(prefix));
   const resultsByText = new Map<string, boolean>();
   return (text) => {
@@ -486,6 +509,54 @@ function createStartsInsideAndEndsBeyondCheck(searchedSpellings: readonly Search
   };
 }
 
+/**
+ * Whether a searched spelling can match inside `text`, at word boundaries of the text (its two ends count as boundaries),
+ * other than `text` as a whole: such a spelling matches inside the correct text `text` wherever its own query does not
+ * skip over it, and a spelling dropped for overlapping an earlier match can have consumed the start of `text` in its
+ * own query. Compared without case for an ignore-case spelling. A spelling of a query that is not whole-word
+ * (`buildEdgeReplacementEntries`) may also start before a non-word character that follows a non-word character, and
+ * needs no boundary at its end. Remembered per text.
+ */
+function createContainsSpellingCheck(searchedSpellings: readonly SearchedSpelling[]): (text: string) => boolean {
+  const spellingsByFirstUnit = indexSpellingsByFirstUnit(searchedSpellings);
+  const isBoundaryAt = (text: string, index: number): boolean => index === 0 || index === text.length || isWordCharacter(characterBefore(text, index)) !== isWordCharacter(characterAt(text, index));
+  const containsIn = (text: string, offset: number, tail: string, foldedTail: string, { isWholeWord, isCaseSensitive }: { isWholeWord: boolean; isCaseSensitive: boolean }): boolean => {
+    const key = `${isWholeWord ? '' : 'e'}${isCaseSensitive ? 's' : 'i'}${(isCaseSensitive ? tail : foldedTail).charAt(0)}`;
+    return (spellingsByFirstUnit.get(key) ?? []).some(({ length, folded }) => length <= tail.length
+      && !(offset === 0 && length === text.length)
+      && (isCaseSensitive ? tail : foldedTail).startsWith(folded)
+      && (!isWholeWord || isBoundaryAt(text, offset + length)));
+  };
+  const resultsByText = new Map<string, boolean>();
+  return (text) => {
+    const known = resultsByText.get(text);
+    if (known !== undefined) {
+      return known;
+    }
+    let found = false;
+    let offset = 0;
+    let previousIsWord = false;
+    for (const character of text) {
+      const isWord = isWordCharacter(character);
+      if (!found) {
+        const tail = text.slice(offset);
+        const foldedTail = tail.toLowerCase();
+        const atBoundary = offset === 0 || isWord !== previousIsWord;
+        if (atBoundary) {
+          found = containsIn(text, offset, tail, foldedTail, { isWholeWord: true, isCaseSensitive: true }) || containsIn(text, offset, tail, foldedTail, { isWholeWord: true, isCaseSensitive: false });
+        }
+        if (!found && (atBoundary || !isWord)) {
+          found = containsIn(text, offset, tail, foldedTail, { isWholeWord: false, isCaseSensitive: true }) || containsIn(text, offset, tail, foldedTail, { isWholeWord: false, isCaseSensitive: false });
+        }
+      }
+      previousIsWord = isWord;
+      offset += character.length;
+    }
+    resultsByText.set(text, found);
+    return found;
+  };
+}
+
 interface SecondPassGroup {
   /** The rebuilt queries of one truncated query (none when every spelling in it is correct text). */
   queries: TermQuery[];
@@ -507,7 +578,8 @@ interface SecondPassGroup {
  *   replacement has no cased character; when that group would not fit the 1 KiB limit (see its size) the plain
  *   spelling stays, and the window can still fill with correct text;
  * - otherwise plain.
- * The rebuilt entries are packed again, so one truncated query can become more than one.
+ * The rebuilt entries are packed again, so one truncated query can become more than one. The entries keep
+ * `isImplicitReplacement`: a case variant the excluding group returns is dropped as correct up to case, as in the first pass.
  */
 function buildSecondPassGroup(truncatedQuery: TermQuery, startsInsideAndEndsBeyond: (text: string) => boolean): SecondPassGroup {
   const { caseSensitive, entries } = truncatedQuery;
@@ -577,6 +649,12 @@ export interface CollectedMatches {
 interface FoundMatch extends TermMatch {
   before: string;
   after: string;
+  /**
+   * True for a match of the implicit spelling of an ignore-case row's replacement (`QueryEntry.isImplicitReplacement`)
+   * where no spelling of the row lies inside it: `go` for `Golang` → `Go`. It is correct text up to case, so it shields
+   * (it takes part in the overlaps) and is dropped as a change like text equal to its replacement.
+   */
+  isCorrectUpToCase: boolean;
 }
 
 interface QueryRun {
@@ -586,6 +664,43 @@ interface QueryRun {
   truncated: boolean;
   /** The `limit` the query was searched with. */
   limit: number;
+}
+
+/** `text` in lower case, a character that has no lower case of the same length (`İ`) unchanged, so that an index in it is an index in `text`. */
+function toLowerCaseSameLength(text: string): string {
+  const lowered = text.toLowerCase();
+  if (lowered.length === text.length) {
+    return lowered;
+  }
+  return [...text].map((character) => {
+    const loweredCharacter = character.toLowerCase();
+    return loweredCharacter.length === character.length ? loweredCharacter : character;
+  }).join('');
+}
+
+/**
+ * Whether a spelling of `term` matches whole-word inside the text of `match`, without regard to case (the row of an
+ * implicit spelling is an ignore-case row), between the word boundaries of the line context `doc.find` returned, which
+ * always holds the character before and after the match, or the end of the line. True for a match over more than one line.
+ */
+function hasSpellingInside(term: Term, match: { range: TextRange; text: string; before: string; after: string }): boolean {
+  if (match.range.start.line !== match.range.end.line) {
+    return true;
+  }
+  const lineText = match.before + match.text + match.after;
+  const foldedLineText = toLowerCaseSameLength(lineText);
+  const matchStart = match.before.length;
+  const matchEnd = matchStart + match.text.length;
+  const isBoundaryAt = (index: number): boolean => isWordCharacter(characterBefore(lineText, index)) !== isWordCharacter(characterAt(lineText, index));
+  return term.spellings.some((spelling) => {
+    const foldedSpelling = toLowerCaseSameLength(spelling);
+    for (let index = foldedLineText.indexOf(foldedSpelling, matchStart); index >= 0 && index + foldedSpelling.length <= matchEnd; index = foldedLineText.indexOf(foldedSpelling, index + 1)) {
+      if (isBoundaryAt(index) && isBoundaryAt(index + foldedSpelling.length)) {
+        return true;
+      }
+    }
+    return false;
+  });
 }
 
 function runQuery(doc: Doc, query: TermQuery, node: NodeHandle | undefined, limit: number = MAX_MATCHES): QueryRun {
@@ -601,7 +716,8 @@ function runQuery(doc: Doc, query: TermQuery, node: NodeHandle | undefined, limi
     }
     const entry = query.entries[groupIndex - 1];
     if (groupIndex > 0 && entry !== undefined) {
-      matches.push({ range: match.range, text: match.text, term: entry.term, before: match.before, after: match.after });
+      const isCorrectUpToCase = entry.isImplicitReplacement && match.text !== entry.term.replacement && !hasSpellingInside(entry.term, match);
+      matches.push({ range: match.range, text: match.text, term: entry.term, before: match.before, after: match.after, isCorrectUpToCase });
     }
   }
   return { query, matches, truncated: result.truncated, limit };
@@ -703,7 +819,7 @@ function findShieldingMatches(matches: readonly FoundMatch[], excludedTexts: Rea
           shieldKeys.add(shieldKey);
           const range = { version: match.range.version, start: { line, column }, end: { line, column: column + text.length } };
           const shields = shieldsBySourceRun.get(excluded.sourceRun) ?? [];
-          shields.push({ range, text, term: excluded.term, before: '', after: '' });
+          shields.push({ range, text, term: excluded.term, before: '', after: '', isCorrectUpToCase: false });
           shieldsBySourceRun.set(excluded.sourceRun, shields);
         }
       }
@@ -727,14 +843,7 @@ function listTruncatedRunsEarliestFirst(runs: readonly QueryRun[]): QueryRun[] {
  * last one, so nothing after the earliest such position is the next in document order. Null when no run is truncated.
  */
 function findTruncationCutoff(runs: readonly QueryRun[]): TextPosition | null {
-  let cutoff: TextPosition | null = null;
-  for (const { matches, truncated } of runs) {
-    const last = matches[matches.length - 1];
-    if (truncated && last !== undefined && (cutoff === null || comparePositions(last.range.start, cutoff) < 0)) {
-      cutoff = last.range.start;
-    }
-  }
-  return cutoff;
+  return findEarliestLastMatchStart(runs.filter((run) => run.truncated));
 }
 
 /** The start of the earliest last match among `runs` that hold a match; null when none does. */
@@ -768,9 +877,9 @@ function listValidPrefix(found: readonly FoundMatch[], runs: readonly QueryRun[]
   return { matches: dropped === undefined ? resolved : resolved.filter((match) => !dropped(match)), isCut: cutoff !== null };
 }
 
-/** The valid prefix of the matches of `runs` that Replace terms proposes: overlaps resolved first (so correct text shields), then those equal to their replacement dropped. */
+/** The valid prefix of the matches of `runs` that Replace terms proposes: overlaps resolved first (so correct text shields), then those equal to their replacement, or correct up to case, dropped. */
 function listValidChanges(found: readonly FoundMatch[], runs: readonly QueryRun[]): ValidPrefix {
-  return listValidPrefix(found, runs, (match) => match.text === match.term.replacement);
+  return listValidPrefix(found, runs, (match) => match.text === match.term.replacement || match.isCorrectUpToCase);
 }
 
 function toCollectedMatches({ matches, isCut }: ValidPrefix, searchStopReason: SearchStopReason | null): CollectedMatches {

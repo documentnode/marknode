@@ -13,8 +13,8 @@ export default async function (context: Context): Promise<void> {
     return;
   }
   if (matchAtOrAfterSelection === undefined && moreMayRemain && matches.length < MAX_MATCHES) {
-    // A query reached its limit of `MAX_MATCHES` matches and the matches of another case class that overlap its own left fewer than that in the list: it ends before the selection, not at the end of the document.
-    context.ui.toast(`Found no term after the selection among the ${matches.length} the search could read before a query reached its limit of ${MAX_MATCHES} matches`);
+    // A query reached its limit of `MAX_MATCHES` matches and the matches of any other query (of either case class, or one that overlaps its own matches) that start earlier left fewer than that in the list: it ends before the selection, not at the end of the document.
+    context.ui.toast(`Found no term after the selection among the ${matches.length} terms the search could read before a query reached its limit of ${MAX_MATCHES} matches`);
     return;
   }
   if (matches.length === 0) {

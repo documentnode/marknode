@@ -243,8 +243,12 @@ a dictionary after the user has reviewed each change, and selects the next term.
   that is there). The replacement of a row with Match case `no` is searched without regard to case
   (as an implicit spelling of its row), so `.Net` and `.net` are matched whole and proposed as `.NET`,
   where the spelling `NET` inside them would have given `..NET`; the replacement of a Match case `yes`
-  row is exact. These queries come after the ones of the spellings (those of Match case `no` rows
-  first), so a spelling's match wins at one range. A replacement made of punctuation only (`—`, `&`)
+  row is exact. A case variant of an implicit spelling is proposed only where a spelling of its row
+  lies inside it (whole-word, without regard to case): `.Net` has the spelling `NET`, so it becomes
+  `.NET`; the `.net` of `help@example.net` has none of `dotnet`, so for the row `dotnet` → `.NET`
+  it is left alone (as is `go` for `Golang` → `Go`, or `Email` for `E-mail; e-mail` → `email`): it is
+  correct up to case, and still shields what it covers. These queries come after the ones of the
+  spellings (those of Match case `no` rows first), so a spelling's match wins at one range. A replacement made of punctuation only (`—`, `&`)
   matches every occurrence of it, wherever it stands, and each occurrence is a match returned: it costs
   search volume in a large document, so prefer a replacement with a word in it. Spellings keep the
   whole-word rule: giving them the same treatment would change where `C++` and `.NET` match, for
@@ -260,22 +264,37 @@ a dictionary after the user has reviewed each change, and selects the next term.
   Match case `yes` row an exact entry in the match-case queries). It is left out when a spelling of
   the same row in the ignore-case class already matches the replacement, such as `Marknode` for
   `MarkNode`: that match shields it, and the entry would only return each occurrence twice. A Match
-  case `no` replacement that a spelling can start inside and end beyond also gets an exact entry in
-  the match-case queries, where a match-case spelling would otherwise match inside it. So `Node`,
+  case `no` replacement that a spelling of any query lies inside, or can start inside and end
+  beyond, also gets an exact entry in the match-case queries (one call more when there was none):
+  a spelling dropped for overlapping an earlier match still consumes text in its own query, and
+  the implicit spelling in the ignore-case query would miss the replacement it consumed the start
+  of, so `Pro` could be changed inside the correct `Editor Pro`. So `Node`,
   `NodeJS` and `node js` → `Node.js` leave the `Node.js` already in the
   document alone, and once the changes are accepted a run again proposes nothing unless a limit
   below applies (a spelling that can match inside another row's correct text and consume what
-  follows, a search that stopped early); Find next term does not search replacements, because a
+  follows, a spelling of another query inside correct text that is not shown to the search, a
+  search that stopped early); Find next term does not search replacements, because a
   replacement is not a spelling. A spelling that two rows share (the same text, or in the
   ignore-case class text that differs only by case) belongs to the first row of its case class in
   every search; at one range an ignore-case row wins over a match-case one, whichever row comes
-  first.
+  first, for the implicit spelling of its replacement as for its spellings (`Docs` → `documents` with Match case `yes`
+  and `foo` → `Docs`, on `Docs`: the replacement of the ignore-case row wins, so `Docs` stays). The
+  replacement of the second of two ignore-case rows whose replacements differ only by case (`Bar`,
+  `BAR`) belongs to the first row too: `BAR` is left alone, being correct up to case, and each row's
+  own spellings give each its replacement, so one run is enough.
   Limit: each query consumes text on its own, so a match dropped for overlapping a match of another
   query can hide the next match of its own query. With the rows `Google Docs` → `GDocs` (ignore
   case), `Docs Editor` → `DE` and `Editor Pro` → `EP` (match case) on `Open Google Docs Editor
   Pro.`, the match-case query finds `Docs Editor` (dropped: it starts inside `Google Docs`) and has
   consumed the `Editor` that `Editor Pro` needs, so only `Google Docs` is proposed; the next run
   proposes `Editor Pro`. One regex over all rows would not do this, but it would not fit 1 KiB.
+  The same limit hides correct text: when the match that was hidden is correct text of a row's
+  replacement, a spelling of another query inside it is no longer shielded and can be changed. With
+  `Google Docs` → `GDocs` (ignore case), `Docs Editor` → `DE` and `EdPro` → `Editor Pro` (match
+  case) and `pro` → `PRO` (ignore case) on `Open Google Docs Editor Pro.`, the correct `Editor Pro`
+  is hidden by the dropped `Docs Editor` (both are in the match-case query), and the `Pro` inside it
+  becomes `PRO`. (An ignore-case row's replacement has an exact entry in the match-case queries too, which a
+  dropped spelling of the ignore-case queries cannot hide; one of the match-case queries can.)
 - **Small searches first, larger ones only where needed.** Returning a match costs time: in the
   script host each match carried from `find` to the script costs about 0.3 to 0.5 ms (more with
   more capture groups per query), and a run may use 5 s of script time, with the time waiting for
@@ -369,11 +388,11 @@ a dictionary after the user has reviewed each change, and selects the next term.
   allowed to grow until its last match reaches the earliest last match of a query already at 1,000
   matches (by position, so a query that ends on that query's line grows too, straight to 1,000).
   Limit: the first 1,000 matches are those of the merged list, and a query that came back
-  truncated at 1,000 can hold fewer list entries than that when the matches of another case class
-  overlap and replace them (`Node` ignoring case, `Node Node` matching case, on 1,200 lines of
+  truncated at 1,000 can hold fewer list entries than that when the matches of any other query
+  (of the other case class, or of another query of its own class) overlap and replace them (`Node` ignoring case, `Node Node` matching case, on 1,200 lines of
   `Node Node`: the 1,000 matches of the first query are 500 lines, which are only 500 entries of
   the list). A selection past them would find a term in a search without limits; the command
-  toasts "Found no term after the selection among the 500 the search could read before a query
+  toasts "Found no term after the selection among the 500 terms the search could read before a query
   reached its limit of 1000 matches" instead of wrapping, since the list ends where that query
   does, not where the document does. (A document with 1,000 or more list entries, and a selection
   after the 1,000th, wraps to the first, as the first 1,000 matches are what the command

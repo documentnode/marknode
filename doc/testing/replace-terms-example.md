@@ -86,13 +86,13 @@ Exercises: `scripts/replace.js`, `scripts/find-next.js`, `src/terms.ts` (`search
    Drive `replace.js` through `Host` as in scenario 4, `ui.review` accepting every item, and record per run: `find` calls, matches returned, `find` seconds, wall seconds.
 3. Expected (release bridge, Apple silicon, an otherwise idle machine): every run ends `Done` with no error; 600 items at N = 600 (one per line), 1000 items from N = 1000 up, in
    document order, with the note "Showing the first 1000; run again for the rest" from N = 1200; 21 `find` calls (11 with `limit: 48`, then 10 with the limit each needs);
-   2,300 to 5,000 matches returned; wall time about 2.1 to 3.0 s (600 to 1,200 lines), 3.1 s (1,500), 3.3 s (2,000 and 3,000), 3.5 to 3.9 s (10,000), with
-   about ±0.5 s of run-to-run noise; there is no note at exactly 1,000 changes (N = 1,000).
+   2,300 to 5,000 matches returned; wall time about 3.3 to 3.8 s at every size (the per-match context checks of the replacement cost about 0.5 s over the earlier 2.1 to 3.5 s), with
+   about ±0.5 s of run-to-run noise. At 10,000 lines the 21st search sometimes would start after the 3 s start deadline: that run reviews about 300 changes (299 measured) with the note "Showing the first 299; the search stopped early to stay within the time a command may take. Run again for the rest" and ends `Done` at about 3.3 s, the other runs the 1000 changes; both are correct; there is no note at exactly 1,000 changes (N = 1,000).
    Before the growing searches the same documents ran into `limit-time` from 2,000 lines up (the first search alone returned up to 17 x 1000 matches).
    With the debug bridge (as in scenario 4) each `find` is slower, so from about 2,000 lines the run stops starting searches at 3 s (counted from the start of the command),
    reviews the first changes known (about 150 to 300; up to about 500 with the all-wrong document at 10,000 lines) with the note "Showing the first N; the search stopped early to stay within the time a command may take. Run again for the rest",
    and still ends `Done` within about 2.5 to 3.9 s: no `limit-time`.
-4. The same with every line `<name lowercase> and <name lowercase> and <Name without spaces>` (all wrong): 22 `find` calls, about 2,300 matches returned, 2.1 to 2.4 s at 600 to 10,000 lines.
+4. The same with every line `<name lowercase> and <name lowercase> and <Name without spaces>` (all wrong): 22 `find` calls, about 2,300 matches returned, 2.5 to 2.9 s at 600 to 10,000 lines.
 5. `find-next.js` with the selection at no selection / the middle line / the last line: 11 calls and 0.4 to 0.5 s from the start (0.56 s at 10,000 lines); 21 calls and about 1.1 to 1.2 s (1.39 s at 10,000 lines) when the selection is past
    what the first 1000 matches reach (the command wraps to the first match, as it did when every query was searched for 1000 matches); never an error.
 

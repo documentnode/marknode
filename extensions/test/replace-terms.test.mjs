@@ -490,8 +490,9 @@ test('a truncated query is searched again without correct text, and shielding st
   await replaceTerms(context);
   const { items, options } = log.reviews[0];
   const queries = distinctQueries(log);
-  assert.equal(queries.length, 2, 'the first-pass query (spellings, replacements as correct text) and its second pass');
-  assert.ok(queries[1].includes('(?-i:'));
+  // The ignore-case query (spellings, replacements as correct text), the match-case query that holds the exact `Google Docs` (a spelling, `Docs`, lies inside it), and the second pass.
+  assert.equal(queries.length, 3);
+  assert.ok(queries[2].includes('(?-i:'));
   // "Docs" inside the correct "Google Docs" is not proposed, "Docs" on its own is. The shielded match used a slot of
   // the 1000-match window, so 998 Marknode lines follow, and more may remain.
   assert.deepEqual(items.slice(0, 2).map((item) => [item.replacement, item.range]), [['documents', range(0, 25, 29)], ['MarkNode', range(1, 0, 8)]]);
@@ -773,8 +774,9 @@ test('correct text is left out of the second pass when no spelling can start ins
   await replaceTerms(context);
   // The ignore-case query is truncated; its second pass leaves "Google Docs" out, but "Docs" inside each
   // occurrence is a shielded match that fills the window: the run says so rather than losing the "Docs" at the end.
-  assert.equal(distinctQueries(log).length, 2);
-  assert.ok(distinctQueries(log)[1].includes('(?-i:'));
+  // The ignore-case query, the exact `Google Docs` in the match-case query (`Docs` lies inside it), the second pass of the first.
+  assert.equal(distinctQueries(log).length, 3);
+  assert.ok(distinctQueries(log)[2].includes('(?-i:'));
   assert.deepEqual(log.toasts, [TOO_MANY_CORRECT_MESSAGE]);
 });
 
@@ -1381,8 +1383,9 @@ test('the replacements with a non-word edge are searched in queries of their own
   const { context, log } = createFakeContext({ text: 'x', termsMarkdown });
   await replaceTerms(context);
   const searches = log.queries.map((query, index) => [query, log.findOptions[index].caseSensitive, log.findOptions[index].wholeWord]);
-  // The ignore-case rows' replacements (`.NET`, `#`) are searched without regard to case, the match-case rows' (`Yahoo!`, `C#`) exact.
-  assert.deepEqual(searches.filter(([, , wholeWord]) => !wholeWord), [['(\\.NET\\b)|(\\#)', false, false], ['(\\bYahoo!)|(\\bC\\#)', true, false]]);
+  // The ignore-case rows' replacements (`.NET`, `#`) are searched without regard to case, the match-case rows' (`Yahoo!`, `C#`) exact, and `.NET`
+  // also exact (a spelling, `NET`, lies inside it).
+  assert.deepEqual(searches.filter(([, , wholeWord]) => !wholeWord), [['(\\.NET\\b)|(\\#)', false, false], ['(\\bYahoo!)|(\\.NET\\b)|(\\bC\\#)', true, false]]);
   assert.ok(searches.filter(([, , wholeWord]) => wholeWord).every(([query]) => !query.includes('\\b')));
 });
 
@@ -1568,6 +1571,18 @@ test('Replace terms with two classes that end on one line grows to the first 100
   assert.ok(log.queries.every((query) => !query.includes('(?-i:')), 'no second pass was needed');
 });
 
+test('a query whose last match is on the line of the clamp but after its position is not searched again: the clamp compares positions, not lines', async () => {
+  // 500 `foo` on lines 0 to 4 and 600 on line 5, then 500 `Bar` after them on line 5: the `foo` query grows to the largest limit and its 1000th
+  // match is on line 5; the `Bar` query ends on that line too (a limit of 264 reaches only its 264th), but after the 1000th `foo`, so a further
+  // search of it can add nothing to the list that is cut at that match.
+  const lines = [...Array.from({ length: 5 }, () => Array(100).fill('foo').join(' ')), [...Array(600).fill('foo'), ...Array(500).fill('Bar')].join(' ')];
+  const { context, log } = createFakeContext({ text: '', lines, termsMarkdown: SAME_LINE_CLAMP_TERMS });
+  await replaceTerms(context);
+  assert.deepEqual(limitsOfQuery(log, '(foo)'), [48, 1000]);
+  assert.deepEqual(limitsOfQuery(log, '(Bar)|(BAR)'), [48, 264]);
+  assert.equal(log.reviews[0].items.length, 1000);
+});
+
 // ---- Find next term whose known matches end before the selection while a query was cut ------------------------------------------
 
 test('Find next term says so, instead of wrapping, when a query at the largest limit leaves a list that ends before the selection', async () => {
@@ -1578,7 +1593,7 @@ test('Find next term says so, instead of wrapping, when a query at the largest l
   const { context, log } = createFakeContext({ text: '', lines, termsMarkdown, selection: { range: range(499, 9, 9), text: '' } });
   await findNextTerm(context);
   assert.equal(log.selects.length, 0);
-  assert.deepEqual(log.toasts, ['Found no term after the selection among the 500 the search could read before a query reached its limit of 1000 matches']);
+  assert.deepEqual(log.toasts, ['Found no term after the selection among the 500 terms the search could read before a query reached its limit of 1000 matches']);
 });
 
 // ---- Find next term: the time budget counts from the start of the command ---------------------------------------------------------
@@ -1701,28 +1716,41 @@ test('the replacement of a match-case row stays exact: its case variants are not
 });
 
 test('the replacement of an ignore-case row is searched without regard to case, in the ignore-case class', async () => {
-  assert.deepEqual(await replaceQueriesOf([['NET', '.NET'], ['Github', 'GitHub', 'yes']]), [[false, '(NET)'], [true, '(Github)|(GitHub)'], [false, '(\\.NET\\b)']]);
+  assert.deepEqual(await replaceQueriesOf([['NET', '.NET'], ['Github', 'GitHub', 'yes']]), [[false, '(NET)'], [true, '(Github)|(GitHub)'], [false, '(\\.NET\\b)'], [true, '(\\.NET\\b)']]);
   assert.deepEqual(await replaceQueriesOf([['node js', 'Node.js']]), [[false, '(Node\\.js)|(node js)']]);
 });
 
 test('two ignore-case rows with replacements that differ only by case: the first row wins the text of both', async () => {
-  // Like a spelling, the replacement of the second row belongs to the first row: the second row's `.NET` is rewritten to `.Net`.
-  const { text } = await replaceTextToFixedPoint([['aa', '.Net'], ['bb', '.NET']], 'x .net and .NET and aa and bb');
-  assert.equal(text, 'x .Net and .Net and .Net and .Net');
+  // Like a spelling, the replacement of the second row belongs to the first row, so `.net` and `.NET` are the first row's correct text up to case:
+  // no spelling of that row lies inside them, so they are left alone (each row's own spellings give each its replacement) and one run is enough.
+  const { text, proposingRuns } = await replaceTextToFixedPoint([['aa', '.Net'], ['bb', '.NET']], 'x .net and .NET and aa and bb');
+  assert.equal(text, 'x .net and .NET and .Net and .NET');
+  assert.equal(proposingRuns, 1);
 });
 
-test('a case variant of a replacement, with the correct text around it, is replaced whole in a truncated search too', async () => {
-  // (A spelling `NET` would match inside each of the 1100 correct `.NET` and fill its window: a limit documented in the README.)
-  const termsMarkdown = dictionary([['dotnet', '.NET']]);
-  const lines = [...createLines(1100, 'ASP.NET'), 'Built on .Net and ASP.net and dotnet.'];
+test('a case variant of a replacement that no spelling of its row lies inside is left alone in a truncated search too', async () => {
+  // 1100 correct `.NET` fill the window of the first row's query (a spelling `NET` would match inside each, a limit documented in
+  // the README, so the row has none that lies inside the variants).
+  const termsMarkdown = dictionary([['dotnet', '.NET'], ['Golang', 'Go']]);
+  const lines = [...createLines(1100, 'ASP.NET'), 'Built on .Net and help@example.net and dotnet, go and Golang.'];
   const reference = createFakeContext({ text: '', lines: [...lines], termsMarkdown, ignoreFindLimit: true });
   await replaceTerms(reference.context);
   const { context, log } = createFakeContext({ text: '', lines: [...lines], termsMarkdown });
   await replaceTerms(context);
   const lastItems = (reviewLog) => reviewLog.reviews[0].items.map((item) => [item.range.start.line, item.range.start.column, item.range.end.column, item.replacement]);
-  assert.deepEqual(lastItems(reference.log), [[1100, 9, 13, '.NET'], [1100, 21, 25, '.NET'], [1100, 30, 36, '.NET']]);
+  // `.Net`, `.net` of the e-mail address and `go` are correct up to case, as the correct text they are; `dotnet` and `Golang` are the changes.
+  assert.deepEqual(lastItems(reference.log), [[1100, 39, 45, '.NET'], [1100, 54, 60, 'Go']]);
   assert.deepEqual(lastItems(log), lastItems(reference.log));
   assert.ok(log.queries.some((query) => query.includes('(\\b') || query.includes('(?-i:')), 'a second pass ran');
+});
+
+test('correct text up to case that fills the window of a truncated query is counted as no change: the run says so, and proposes no wrong change', async () => {
+  const termsMarkdown = dictionary([['dotnet', '.NET']]);
+  const lines = [...createLines(1100, 'help@example.net'), 'Now dotnet.'];
+  const { context, log } = createFakeContext({ text: '', lines, termsMarkdown });
+  await replaceTerms(context);
+  assert.deepEqual(log.toasts, [TOO_MANY_CORRECT_MESSAGE]);
+  assert.equal(log.reviews.length, 0);
 });
 
 /** A random word in random case: each ASCII letter upper or lower. */
@@ -1776,4 +1804,180 @@ test('case variants of replacements, with and without a non-word edge, are repla
     assert.ok(proposingRuns <= 1, `seed ${seed}: ${proposingRuns} runs proposed something`);
     assert.deepEqual(lines, expected, `seed ${seed}: ${JSON.stringify(rows)}`);
   }
+});
+
+// ---- the replacement of an ignore-case row is proposed only where a spelling of the row lies inside it --------------------------
+
+test('the replacement of an ignore-case row in another case is left alone when no spelling of its row lies inside it: Golang -> Go', async () => {
+  const lines = ["Let's go: write Golang code, GO home and Go."];
+  const { proposingRuns } = await replaceUntilNothingIsProposed(lines, dictionary([['Golang', 'Go']]));
+  assert.equal(proposingRuns, 1);
+  assert.deepEqual(lines, ["Let's go: write Go code, GO home and Go."]);
+});
+
+test('Email and EMAIL are left alone for E-mail; e-mail -> email (Match case no), the spellings are replaced', async () => {
+  const lines = ['Email me: EMAIL, E-mail or e-mail, then email.'];
+  const { proposingRuns } = await replaceUntilNothingIsProposed(lines, dictionary([['E-mail; e-mail', 'email']]));
+  assert.equal(proposingRuns, 1);
+  assert.deepEqual(lines, ['Email me: EMAIL, email or email, then email.']);
+});
+
+test('a sentence-initial Website is left alone for Web site; web-site -> website', async () => {
+  const lines = ['Website news. Our Web site and the web-site, a website.'];
+  const { proposingRuns } = await replaceUntilNothingIsProposed(lines, dictionary([['Web site; web-site', 'website']]));
+  assert.equal(proposingRuns, 1);
+  assert.deepEqual(lines, ['Website news. Our website and the website, a website.']);
+});
+
+test('the end of an e-mail address is left alone for dotnet -> .NET: its case variant has no spelling inside', async () => {
+  const lines = ['Write help@example.net about dotnet, .NET and .Net.'];
+  const { proposingRuns } = await replaceUntilNothingIsProposed(lines, dictionary([['dotnet', '.NET']]));
+  assert.equal(proposingRuns, 1);
+  assert.deepEqual(lines, ['Write help@example.net about .NET, .NET and .Net.']);
+});
+
+test('a case variant that a spelling of the row lies inside is still replaced whole; the spelling is matched at word boundaries only', async () => {
+  // `Node` lies inside `node.js` and `NODE.JS`; `YAHOO!` has `yahoo`; `.Net` has `NET`. `Nodes.js` has no spelling at a word boundary.
+  const lines = ['node.js, NODE.JS and Nodes.js; YAHOO! and .Net'];
+  const { proposingRuns } = await replaceUntilNothingIsProposed(lines, dictionary([['Node; NodeJS', 'Node.js'], ['yahoo', 'Yahoo!'], ['NET', '.NET']]));
+  assert.equal(proposingRuns, 1);
+  assert.deepEqual(lines, ['Node.js, Node.js and Nodes.js; Yahoo! and .NET']);
+});
+
+test('a case variant correct up to case still shields a spelling of another row inside it', async () => {
+  // `go tools` is not changed (no spelling of its row, `Gopher`, lies inside it), and neither is the `tools` of another row inside it.
+  const lines = ['go tools, Gopher and tools'];
+  await replaceUntilNothingIsProposed(lines, dictionary([['Gopher', 'Go Tools'], ['tools', 'utilities']]));
+  assert.deepEqual(lines, ['go tools, Go Tools and utilities']);
+});
+
+test('case variants with no spelling inside are left alone and a run again proposes nothing, over random documents', async () => {
+  const stems = ['alpha', 'beta', 'gamma', 'delta', 'omega', 'sigma'];
+  for (const seed of RANDOM_CASE_SEEDS) {
+    const random = createRandom(seed * 17);
+    const kinds = stems.map((stem) => {
+      const capitalised = stem[0].toUpperCase() + stem.slice(1);
+      return random.pick([
+        { rows: [[`${stem}lang`, capitalised]], replacement: capitalised, spelling: `${stem}lang` },
+        { rows: [[`${stem}net; ${stem}-net`, `.${stem.toUpperCase()}`]], replacement: `.${stem.toUpperCase()}`, spelling: `${stem}net` },
+        { rows: [[`${stem}mail`, `${capitalised}!`]], replacement: `${capitalised}!`, spelling: `${stem}mail` },
+      ]);
+    });
+    const lines = [];
+    const expected = [];
+    for (let lineIndex = 0; lineIndex < 40; lineIndex++) {
+      const tokens = [];
+      const wanted = [];
+      for (let tokenIndex = 0; tokenIndex < 1 + random.int(5); tokenIndex++) {
+        const kind = random.pick(kinds);
+        if (random.int(2) === 0) {
+          const variant = randomCase(random, kind.replacement);
+          tokens.push(variant);
+          wanted.push(variant);
+        } else {
+          tokens.push(randomCase(random, kind.spelling));
+          wanted.push(kind.replacement);
+        }
+      }
+      lines.push(tokens.join(' and '));
+      expected.push(wanted.join(' and '));
+    }
+    const rows = kinds.flatMap((kind) => kind.rows);
+    const { proposingRuns } = await replaceUntilNothingIsProposed(lines, dictionary(rows), 6);
+    assert.ok(proposingRuns <= 1, `seed ${seed}: ${proposingRuns} runs proposed something`);
+    assert.deepEqual(lines, expected, `seed ${seed}: ${JSON.stringify(rows)}`);
+  }
+});
+
+test('rows whose replacements differ only by case converge in one run: the first row owns the text of both, as correct text', async () => {
+  const lines = ['foo baz BAR bar'];
+  const { proposingRuns } = await replaceUntilNothingIsProposed(lines, dictionary([['foo', 'Bar'], ['baz', 'BAR']]));
+  assert.equal(proposingRuns, 1);
+  assert.deepEqual(lines, ['Bar BAR BAR bar']);
+  const matchCaseSecond = ['foo baz'];
+  assert.equal((await replaceUntilNothingIsProposed(matchCaseSecond, dictionary([['foo', 'Bar'], ['baz', 'BAR', 'yes']]))).proposingRuns, 1);
+  assert.deepEqual(matchCaseSecond, ['Bar BAR']);
+});
+
+// ---- a spelling lies inside the replacement of an ignore-case row: its exact entry in the match-case class ----------------------
+
+/** The Replace terms run on `text` repeated until nothing is proposed: the text it ended with and the runs that proposed something. */
+async function replaceTextUntilNothingIsProposed(rows, text) {
+  const lines = [text];
+  const { proposingRuns } = await replaceUntilNothingIsProposed(lines, dictionary(rows), 6);
+  return { text: lines[0], proposingRuns };
+}
+
+test('a spelling dropped for overlapping an earlier match does not hide the replacement of an ignore-case row, so a spelling inside it is not changed', async () => {
+  // `docs editor` starts inside the correct `Google Docs` (dropped) and consumes the `Editor` that the correct `Editor Pro` begins with;
+  // `Pro` (match case) lies inside `Editor Pro`. The exact `Editor Pro` in the match-case query keeps `Pro` from being changed there.
+  const rows = [['GDocs', 'Google Docs', 'yes'], ['docs editor', 'Docs-Editor'], ['editorpro', 'Editor Pro'], ['Pro', 'PRO', 'yes']];
+  const { context, log } = createFakeContext({ text: 'Open Google Docs Editor Pro today.', termsMarkdown: dictionary(rows) });
+  await replaceTerms(context);
+  assert.deepEqual(log.toasts, ['No terms to replace']);
+  assert.ok(log.queries.some((query, index) => log.findOptions[index].caseSensitive && query.includes('(Editor Pro)')), JSON.stringify(log.queries));
+});
+
+test('the same with an ignore-case spelling inside the replacement, and the first replacement an implicit spelling of an ignore-case row', async () => {
+  const rows = [['gdocs', 'Google Docs'], ['docs editor', 'DocsEditor'], ['editorpro', 'Editor Pro'], ['Pro', 'PRO', 'yes']];
+  const { context, log } = createFakeContext({ text: 'Open Google Docs Editor Pro today.', termsMarkdown: dictionary(rows) });
+  await replaceTerms(context);
+  assert.deepEqual(log.toasts, ['No terms to replace']);
+});
+
+test('a replacement with a non-word edge that a spelling dropped for overlapping hides is shielded too: -eDiTOR, Pro Node', async () => {
+  // `Editor Pro` (ignore case) starts inside the correct `-eDiTOR` (match case), is dropped there, and has consumed the ` Pro` of the
+  // correct `Pro Node` (a replacement of an ignore-case row), so `Node` inside it would be changed.
+  const rows = [['Google Docs', '-eDiTOR', 'yes'], ['Editor Pro', 'Run Mark'], ['Node; Docs', 'Pro Node']];
+  const lines = ['-eDiTOR Pro Node today'];
+  const { proposingRuns } = await replaceUntilNothingIsProposed(lines, dictionary(rows), 6);
+  assert.equal(proposingRuns, 0);
+  assert.deepEqual(lines, ['-eDiTOR Pro Node today']);
+});
+
+test('the replacement of an ignore-case row gets an exact entry in the match-case queries when a spelling of any class lies inside it, and not otherwise', async () => {
+  // Match-case spelling inside, ignore-case spelling inside, a spelling inside only beyond a word boundary (`Pro` of `Professional`), and an own spelling equal to the whole replacement.
+  assert.deepEqual(await replaceQueriesOf([['editorpro', 'Editor Pro'], ['Pro', 'PRO', 'yes']]), [[false, '(Editor Pro)|(editorpro)'], [true, '(Editor Pro)|(Pro)|(PRO)']]);
+  assert.deepEqual(await replaceQueriesOf([['editorpro', 'Editor Pro'], ['pro', 'PRO']]), [[false, '(Editor Pro)|(editorpro)|(pro)'], [true, '(Editor Pro)']]);
+  assert.deepEqual(await replaceQueriesOf([['editorpro', 'Editor Professional'], ['Pro', 'PRO', 'yes']]), [[false, '(Editor Professional)|(editorpro)'], [true, '(Pro)|(PRO)']]);
+  assert.deepEqual(await replaceQueriesOf([['Marknode', 'MarkNode']]), [[false, '(Marknode)']]);
+});
+
+test('the replacement of an ignore-case row with a non-word edge gets an exact entry in the match-case edge query when a spelling lies inside it', async () => {
+  assert.deepEqual(await replaceQueriesOf([['NET', '.NET']]), [[false, '(NET)'], [false, '(\\.NET\\b)'], [true, '(\\.NET\\b)']]);
+  assert.deepEqual(await replaceQueriesOf([['dotnet', '.NET']]), [[false, '(dotnet)'], [false, '(\\.NET\\b)']]);
+});
+
+// ---- the word character and the case-insensitive edge entries that decide a shielding rule --------------------------------------
+
+test('a joiner (a Join_Control character) is a word character: a replacement ending with it has no non-word edge, so it is searched whole-word', async () => {
+  // U+200D is a word character in Rust's `\b`: with it counted, `A` + joiner needs no edge query of its own.
+  const queries = await replaceQueriesOf([['aa', 'A\u200D']]);
+  assert.deepEqual(queries, [[false, '(A\u200D)|(aa)']]);
+  assert.deepEqual(await replaceQueriesOf([['aa', '\u200DA']]), [[false, '(\u200DA)|(aa)']]);
+});
+
+test('an ignore-case replacement with a non-word edge that begins with the tail of correct text of another case keeps that text exact: ASP.Net, .NET Core', async () => {
+  // The edge entry `.NET Core` (an ignore-case row) can start inside the correct `ASP.Net` (`.Net` is its beginning up to case) and end beyond it.
+  const queries = await replaceQueriesOf([['aspnet', 'ASP.Net'], ['core', '.NET Core']]);
+  assert.ok(queries.some(([caseSensitive, query]) => caseSensitive && query.includes('(ASP\\.Net)')), JSON.stringify(queries));
+});
+
+test('limit (README): correct text hidden by a dropped spelling of its own query lets a spelling of another query change inside it', async () => {
+  // `Docs Editor` (match case) is dropped for overlapping `Google Docs` and has consumed the `Editor` of the correct `Editor Pro`
+  // (a match-case row's replacement, in the same query), so `pro` (ignore case) is not shielded there: `Editor PRO`.
+  const rows = [['Google Docs', 'GDocs'], ['Docs Editor', 'DE', 'yes'], ['EdPro', 'Editor Pro', 'yes'], ['pro', 'PRO']];
+  const lines = ['Open Google Docs Editor Pro.'];
+  const { proposingRuns } = await replaceUntilNothingIsProposed(lines, dictionary(rows), 6);
+  assert.equal(proposingRuns, 1);
+  assert.deepEqual(lines, ['Open GDocs Editor PRO.']);
+});
+
+test('a spelling inside a case variant is found at the right place when a character before it has a longer lower case (İ)', async () => {
+  // `İ` lower-cases to two code units: indexes in the lower-cased line must still be indexes in the line.
+  // (The fake's `\b` knows ASCII only, so `İ` stands inside the replacement.)
+  const lines = ['mr İzmir tour, MR İzmir TOUR and Mr İzmir Tourist'];
+  const { proposingRuns } = await replaceUntilNothingIsProposed(lines, dictionary([['tour', 'Mr İzmir Tour']]), 6);
+  assert.equal(proposingRuns, 1);
+  assert.deepEqual(lines, ['Mr İzmir Tour, Mr İzmir Tour and Mr İzmir Tourist']);
 });

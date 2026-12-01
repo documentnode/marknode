@@ -60,28 +60,29 @@ function describeSpelling(spelling) {
   const characters = [...spelling];
   return characters.length > 60 ? `${characters.slice(0, 60).join("")}...` : spelling;
 }
-function buildPlainEntry(term, spelling) {
+function buildPlainEntry(term, spelling, isImplicitReplacement) {
   const group = `(${escapeForRustRegex(spelling)})`;
-  return { term, spelling, group, plainBytes: utf8Length(group) };
+  return { term, spelling, group, plainBytes: utf8Length(group), isImplicitReplacement };
 }
 function hasNonWordEdge(text) {
   const characters = [...text];
   return !isWordCharacter(characters[0]) || !isWordCharacter(characters[characters.length - 1]);
 }
-function buildEdgeReplacementEntry(term) {
+function buildEdgeReplacementEntry(term, isImplicitReplacement) {
   const characters = [...term.replacement];
   const escaped = escapeForRustRegex(term.replacement);
   const group = `(${isWordCharacter(characters[0]) ? "\\b" : ""}${escaped}${isWordCharacter(characters[characters.length - 1]) ? "\\b" : ""})`;
-  return { term, spelling: term.replacement, group, plainBytes: utf8Length(`(${escaped})`) };
+  return { term, spelling: term.replacement, group, plainBytes: utf8Length(`(${escaped})`), isImplicitReplacement };
 }
-function buildEdgeReplacementEntries(terms, caseSensitive) {
+function buildEdgeReplacementEntries(terms, caseSensitive, withExactEntryInMatchCase = /* @__PURE__ */ new Set()) {
   const entries = [];
   const keysSeen = /* @__PURE__ */ new Set();
   for (const term of terms) {
     const key = caseSensitive ? term.replacement : term.replacement.toLowerCase();
-    if (term.matchCase === caseSensitive && hasNonWordEdge(term.replacement) && !keysSeen.has(key)) {
+    const isEntered = term.matchCase === caseSensitive || caseSensitive && withExactEntryInMatchCase.has(term);
+    if (isEntered && hasNonWordEdge(term.replacement) && !keysSeen.has(key)) {
       keysSeen.add(key);
-      const entry = buildEdgeReplacementEntry(term);
+      const entry = buildEdgeReplacementEntry(term, !caseSensitive);
       if (utf8Length(entry.group) <= MAX_QUERY_BYTES) {
         entries.push(entry);
       }
@@ -117,7 +118,7 @@ function buildEntriesOfCaseClass(terms, caseSensitive, shieldReplacements, rules
   const entries = [];
   const firstTermByKey = /* @__PURE__ */ new Map();
   const spellingsSeen = /* @__PURE__ */ new Set();
-  const addEntry = (term, spelling) => {
+  const addEntry = (term, spelling, isImplicitReplacement) => {
     const key = caseSensitive ? spelling : spelling.toLowerCase();
     const firstTerm = firstTermByKey.get(key);
     if (firstTerm !== void 0 && firstTerm !== term || spellingsSeen.has(spelling)) {
@@ -125,11 +126,11 @@ function buildEntriesOfCaseClass(terms, caseSensitive, shieldReplacements, rules
     }
     firstTermByKey.set(key, term);
     spellingsSeen.add(spelling);
-    entries.push(buildPlainEntry(term, spelling));
+    entries.push(buildPlainEntry(term, spelling, isImplicitReplacement));
   };
   for (const term of terms) {
     if (term.matchCase === caseSensitive) {
-      term.spellings.forEach((spelling) => addEntry(term, spelling));
+      term.spellings.forEach((spelling) => addEntry(term, spelling, false));
     }
   }
   for (const entry of entries) {
@@ -141,7 +142,7 @@ function buildEntriesOfCaseClass(terms, caseSensitive, shieldReplacements, rules
     for (const term of terms) {
       const isEntered = caseSensitive ? term.matchCase || rules.withExactEntryInMatchCase.has(term) : !term.matchCase && !rules.withoutImplicitSpelling.has(term);
       if (isEntered && !hasNonWordEdge(term.replacement) && utf8Length(`(${escapeForRustRegex(term.replacement)})`) <= MAX_QUERY_BYTES) {
-        addEntry(term, term.replacement);
+        addEntry(term, term.replacement, !caseSensitive);
       }
     }
   }
@@ -155,17 +156,20 @@ function buildQueries(terms, callsBesidesSearches, shieldReplacements) {
   const ignoreCaseEntries = buildEntriesOfCaseClass(terms, false, shieldReplacements, { ...NO_REPLACEMENT_ENTRY_RULES, withoutImplicitSpelling });
   let matchCaseEntries = buildEntriesOfCaseClass(terms, true, shieldReplacements, NO_REPLACEMENT_ENTRY_RULES);
   const ignoreCaseEdgeEntries = shieldReplacements ? buildEdgeReplacementEntries(terms, false) : [];
-  const matchCaseEdgeEntries = shieldReplacements ? buildEdgeReplacementEntries(terms, true) : [];
+  let matchCaseEdgeEntries = shieldReplacements ? buildEdgeReplacementEntries(terms, true) : [];
   if (shieldReplacements) {
-    const startsInsideAndEndsBeyond = createStartsInsideAndEndsBeyondCheck([
+    const searchedSpellings = [
       ...toSearchedSpellings(ignoreCaseEntries, false, true),
       ...toSearchedSpellings(matchCaseEntries, true, true),
       ...toSearchedSpellings(ignoreCaseEdgeEntries, false, false),
       ...toSearchedSpellings(matchCaseEdgeEntries, true, false)
-    ]);
-    const withExactEntryInMatchCase = new Set(terms.filter((term) => !term.matchCase && !hasNonWordEdge(term.replacement) && startsInsideAndEndsBeyond(term.replacement)));
+    ];
+    const startsInsideAndEndsBeyond = createStartsInsideAndEndsBeyondCheck(searchedSpellings);
+    const containsSpelling = createContainsSpellingCheck(searchedSpellings);
+    const withExactEntryInMatchCase = new Set(terms.filter((term) => !term.matchCase && (containsSpelling(term.replacement) || startsInsideAndEndsBeyond(term.replacement))));
     if (withExactEntryInMatchCase.size > 0) {
       matchCaseEntries = buildEntriesOfCaseClass(terms, true, shieldReplacements, { ...NO_REPLACEMENT_ENTRY_RULES, withExactEntryInMatchCase });
+      matchCaseEdgeEntries = buildEdgeReplacementEntries(terms, true, withExactEntryInMatchCase);
     }
   }
   const queries = [
@@ -204,7 +208,7 @@ function isEqualUpToCase(spelling, replacement) {
   const replacementCharacters = [...replacement];
   return spellingCharacters.length === replacementCharacters.length && replacementCharacters.every((character, index) => spellingCharacters[index] === character || otherCaseVariants(character).includes(spellingCharacters[index]));
 }
-function createStartsInsideAndEndsBeyondCheck(searchedSpellings) {
+function indexSpellingsByFirstUnit(searchedSpellings) {
   const spellingsByFirstUnit = /* @__PURE__ */ new Map();
   for (const { spelling, caseSensitive, wholeWord } of searchedSpellings) {
     const folded = caseSensitive ? spelling : spelling.toLowerCase();
@@ -216,6 +220,10 @@ function createStartsInsideAndEndsBeyondCheck(searchedSpellings) {
       sameKey.push({ length: spelling.length, folded });
     }
   }
+  return spellingsByFirstUnit;
+}
+function createStartsInsideAndEndsBeyondCheck(searchedSpellings) {
+  const spellingsByFirstUnit = indexSpellingsByFirstUnit(searchedSpellings);
   const startsWithTail = (key, prefix, tailLength) => (spellingsByFirstUnit.get(key) ?? []).some(({ length, folded }) => length > tailLength && folded.startsWith(prefix));
   const resultsByText = /* @__PURE__ */ new Map();
   return (text) => {
@@ -245,11 +253,76 @@ function createStartsInsideAndEndsBeyondCheck(searchedSpellings) {
     return found;
   };
 }
+function createContainsSpellingCheck(searchedSpellings) {
+  const spellingsByFirstUnit = indexSpellingsByFirstUnit(searchedSpellings);
+  const isBoundaryAt = (text, index) => index === 0 || index === text.length || isWordCharacter(characterBefore(text, index)) !== isWordCharacter(characterAt(text, index));
+  const containsIn = (text, offset, tail, foldedTail, { isWholeWord, isCaseSensitive }) => {
+    const key = `${isWholeWord ? "" : "e"}${isCaseSensitive ? "s" : "i"}${(isCaseSensitive ? tail : foldedTail).charAt(0)}`;
+    return (spellingsByFirstUnit.get(key) ?? []).some(({ length, folded }) => length <= tail.length && !(offset === 0 && length === text.length) && (isCaseSensitive ? tail : foldedTail).startsWith(folded) && (!isWholeWord || isBoundaryAt(text, offset + length)));
+  };
+  const resultsByText = /* @__PURE__ */ new Map();
+  return (text) => {
+    const known = resultsByText.get(text);
+    if (known !== void 0) {
+      return known;
+    }
+    let found = false;
+    let offset = 0;
+    let previousIsWord = false;
+    for (const character of text) {
+      const isWord = isWordCharacter(character);
+      if (!found) {
+        const tail = text.slice(offset);
+        const foldedTail = tail.toLowerCase();
+        const atBoundary = offset === 0 || isWord !== previousIsWord;
+        if (atBoundary) {
+          found = containsIn(text, offset, tail, foldedTail, { isWholeWord: true, isCaseSensitive: true }) || containsIn(text, offset, tail, foldedTail, { isWholeWord: true, isCaseSensitive: false });
+        }
+        if (!found && (atBoundary || !isWord)) {
+          found = containsIn(text, offset, tail, foldedTail, { isWholeWord: false, isCaseSensitive: true }) || containsIn(text, offset, tail, foldedTail, { isWholeWord: false, isCaseSensitive: false });
+        }
+      }
+      previousIsWord = isWord;
+      offset += character.length;
+    }
+    resultsByText.set(text, found);
+    return found;
+  };
+}
 function comparePositions(a, b) {
   return a.line !== b.line ? a.line - b.line : a.column - b.column;
 }
 function describeSearchLimit(reason) {
   return reason === "time" ? "the time a command may take" : "the number of operation calls a command may make";
+}
+function toLowerCaseSameLength(text) {
+  const lowered = text.toLowerCase();
+  if (lowered.length === text.length) {
+    return lowered;
+  }
+  return [...text].map((character) => {
+    const loweredCharacter = character.toLowerCase();
+    return loweredCharacter.length === character.length ? loweredCharacter : character;
+  }).join("");
+}
+function hasSpellingInside(term, match) {
+  if (match.range.start.line !== match.range.end.line) {
+    return true;
+  }
+  const lineText = match.before + match.text + match.after;
+  const foldedLineText = toLowerCaseSameLength(lineText);
+  const matchStart = match.before.length;
+  const matchEnd = matchStart + match.text.length;
+  const isBoundaryAt = (index) => isWordCharacter(characterBefore(lineText, index)) !== isWordCharacter(characterAt(lineText, index));
+  return term.spellings.some((spelling) => {
+    const foldedSpelling = toLowerCaseSameLength(spelling);
+    for (let index = foldedLineText.indexOf(foldedSpelling, matchStart); index >= 0 && index + foldedSpelling.length <= matchEnd; index = foldedLineText.indexOf(foldedSpelling, index + 1)) {
+      if (isBoundaryAt(index) && isBoundaryAt(index + foldedSpelling.length)) {
+        return true;
+      }
+    }
+    return false;
+  });
 }
 function runQuery(doc, query, node, limit = MAX_MATCHES) {
   const options = { regex: true, wholeWord: query.wholeWord, caseSensitive: query.caseSensitive, skip: "code", limit, ...node === void 0 ? {} : { node } };
@@ -263,7 +336,8 @@ function runQuery(doc, query, node, limit = MAX_MATCHES) {
     }
     const entry = query.entries[groupIndex - 1];
     if (groupIndex > 0 && entry !== void 0) {
-      matches.push({ range: match.range, text: match.text, term: entry.term, before: match.before, after: match.after });
+      const isCorrectUpToCase = entry.isImplicitReplacement && match.text !== entry.term.replacement && !hasSpellingInside(entry.term, match);
+      matches.push({ range: match.range, text: match.text, term: entry.term, before: match.before, after: match.after, isCorrectUpToCase });
     }
   }
   return { query, matches, truncated: result.truncated, limit };
@@ -289,18 +363,21 @@ function isWordCharacter(character) {
   }
   return /[\p{Alphabetic}\p{M}\p{Nd}\p{Pc}\p{Join_Control}]/u.test(character);
 }
+function characterBefore(text, index) {
+  if (index <= 0) {
+    return void 0;
+  }
+  const low = text.charCodeAt(index - 1);
+  return index >= 2 && low >= 56320 && low <= 57343 ? text.slice(index - 2, index) : text[index - 1];
+}
+function characterAt(text, index) {
+  return index < text.length ? String.fromCodePoint(text.codePointAt(index)) : void 0;
+}
 function listTruncatedRunsEarliestFirst(runs) {
   return runs.filter((run) => run.truncated && run.matches.length > 0).sort((a, b) => comparePositions(a.matches[a.matches.length - 1].range.start, b.matches[b.matches.length - 1].range.start));
 }
 function findTruncationCutoff(runs) {
-  let cutoff = null;
-  for (const { matches, truncated } of runs) {
-    const last = matches[matches.length - 1];
-    if (truncated && last !== void 0 && (cutoff === null || comparePositions(last.range.start, cutoff) < 0)) {
-      cutoff = last.range.start;
-    }
-  }
-  return cutoff;
+  return findEarliestLastMatchStart(runs.filter((run) => run.truncated));
 }
 function findEarliestLastMatchStart(runs) {
   let earliest = null;
@@ -410,7 +487,7 @@ async function find_next_default(context) {
     return;
   }
   if (matchAtOrAfterSelection === void 0 && moreMayRemain && matches.length < MAX_MATCHES) {
-    context.ui.toast(`Found no term after the selection among the ${matches.length} the search could read before a query reached its limit of ${MAX_MATCHES} matches`);
+    context.ui.toast(`Found no term after the selection among the ${matches.length} terms the search could read before a query reached its limit of ${MAX_MATCHES} matches`);
     return;
   }
   if (matches.length === 0) {
