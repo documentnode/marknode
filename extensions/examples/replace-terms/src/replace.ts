@@ -1,13 +1,15 @@
 import type { Context } from 'marknode';
-import { MAX_MATCHES, buildReplaceQueries, collectChanges, loadTerms } from './terms';
+import { MAX_MATCHES, buildReplaceQueries, collectChanges, describeSearchLimit, loadTerms } from './terms';
 
 export default async function (context: Context): Promise<void> {
+  const startedAtMs = Date.now();
   const queries = buildReplaceQueries(loadTerms(context.extension));
-  const collected = collectChanges(context.doc, queries, context.target ?? undefined);
+  const collected = collectChanges(context.doc, queries, { node: context.target ?? undefined, startedAtMs });
+  const { searchStopReason } = collected;
   if (collected.matches.length === 0) {
     context.ui.toast(
-      collected.searchStoppedEarly
-        ? 'The search stopped early to stay within the time a command may take, before finding a change; run Replace terms on a smaller section'
+      searchStopReason !== null
+        ? `The search stopped early to stay within ${describeSearchLimit(searchStopReason)}, before finding a change; run Replace terms on a smaller section`
         : collected.moreMayRemain
           ? `The first ${MAX_MATCHES} matches need no change; run Replace terms on a smaller section to reach the rest`
           : 'No terms to replace',
@@ -23,10 +25,10 @@ export default async function (context: Context): Promise<void> {
   const accepted = context.ui.review(items, {
     title: 'Replace terms',
     applyLabel: 'Replace',
-    ...(collected.searchStoppedEarly
-      ? { note: `Showing the first ${items.length}; the search stopped early to stay within the time a command may take. Run again for the rest` }
+    ...(searchStopReason !== null
+      ? { note: `Showing the first ${items.length}; the search stopped early to stay within ${describeSearchLimit(searchStopReason)}. Run again for the rest` }
       : collected.moreMayRemain
-        ? { note: `Showing the first ${MAX_MATCHES}; run again for the rest` }
+        ? { note: `Showing the first ${items.length}; run again for the rest` }
         : {}),
   });
   if (accepted === null || accepted.length === 0) {

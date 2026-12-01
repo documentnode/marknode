@@ -31,7 +31,8 @@ function readFirstTable(markdown) {
  * the escapes this extension writes must all be of that kind. JavaScript is laxer, so check.
  */
 function assertRustCompatiblePattern(pattern) {
-  assert.ok(!/\\[^\\.+*?()|[\]{}^$#&\-~]/.test(pattern), `not valid in Rust regex: ${pattern}`);
+  // `\b` (a word boundary) is the one letter escape this extension writes, for a replacement that is searched without the whole-word option.
+  assert.ok(!/\\[^\\.+*?()|[\]{}^$#&\-~b]/.test(pattern), `not valid in Rust regex: ${pattern}`);
 }
 
 /**
@@ -39,7 +40,7 @@ function assertRustCompatiblePattern(pattern) {
  * RegExp has no inline flags (`(?-i:...)`), so the case folding is done here instead of by the `i` flag: every
  * literal that is under case-insensitivity becomes the class of its lower and upper case, every literal under a
  * `(?-i:...)` group (or in a case-sensitive query) stays exact, and the groups lose their flags. This is the same
- * semantics as Rust's `(?i)` with inline overrides for the constructs this extension writes (literals, escapes,
+ * semantics as Rust's `(?i)` with inline overrides for the constructs this extension writes (literals, escapes, `\b`,
  * `|`, capturing and non-capturing groups, `(?-i:...)`, `[...]` classes under `(?-i:...)`); anything else throws,
  * so an unmodelled construct cannot pass unnoticed.
  */
@@ -52,6 +53,10 @@ function toJavaScriptPattern(rustPattern, caseInsensitive) {
     let character = rustPattern[index];
     if (character === '\\') {
       character = rustPattern[++index];
+      if (character === 'b') {
+        source += '\\b';
+        continue;
+      }
     } else if (character === '(') {
       const flagGroup = /^\(\?(-?)i:/.exec(rustPattern.slice(index));
       if (flagGroup !== null) {
@@ -127,10 +132,11 @@ function createFakeContext({ text, lines = text.split('\n'), termsMarkdown = shi
         log.findOptions.push(options);
         assert.ok(Buffer.byteLength(query, 'utf8') <= 1024, 'query over 1 KiB');
         assert.equal(options.regex, true);
-        assert.equal(options.wholeWord, true);
+        assert.equal(typeof options.wholeWord, 'boolean');
         assert.equal(options.skip, 'code');
         assertRustCompatiblePattern(query);
-        const pattern = new RegExp(`\\b(?:${toJavaScriptPattern(query, !options.caseSensitive)})\\b`, 'g');
+        const source = toJavaScriptPattern(query, !options.caseSensitive);
+        const pattern = new RegExp(options.wholeWord ? `\\b(?:${source})\\b` : `(?:${source})`, 'g');
         const handle = options.node;
         const indexPath = handle === undefined ? undefined : (handle.node ?? handle).indexPath;
         const [firstLine, lastLine] = indexPath === undefined ? [0, lines.length - 1] : sections[indexPath];
@@ -414,6 +420,10 @@ function dictionary(rows) {
 }
 
 const TOO_MANY_CORRECT_MESSAGE = 'The first 1000 matches need no change; run Replace terms on a smaller section to reach the rest';
+const TIME_LIMIT = 'the time a command may take';
+const CALLS_LIMIT = 'the number of operation calls a command may make';
+const stoppedEarlyToast = (limit) => `The search stopped early to stay within ${limit}, before finding a change; run Replace terms on a smaller section`;
+const stoppedEarlyNote = (shown, limit) => `Showing the first ${shown}; the search stopped early to stay within ${limit}. Run again for the rest`;
 
 test('the first pass searches every spelling plainly, including one equal to its replacement', async () => {
   const termsMarkdown = dictionary([['Marknode; MarkNode', 'MarkNode'], ['email; e-mail', 'email', 'yes']]);
@@ -486,7 +496,7 @@ test('a truncated query is searched again without correct text, and shielding st
   // the 1000-match window, so 998 Marknode lines follow, and more may remain.
   assert.deepEqual(items.slice(0, 2).map((item) => [item.replacement, item.range]), [['documents', range(0, 25, 29)], ['MarkNode', range(1, 0, 8)]]);
   assert.equal(items.length, 999);
-  assert.equal(options.note, 'Showing the first 1000; run again for the rest');
+  assert.equal(options.note, 'Showing the first 999; run again for the rest');
 });
 
 test('1500 wrong spellings: run again reviews the remaining 500 with no note, then nothing is left', async () => {
@@ -543,7 +553,7 @@ test('with a truncated query the list is the first changes in document order, no
   const { context, log } = createFakeContext({ text: '', lines, termsMarkdown });
   await replaceTerms(context);
   assert.deepEqual(log.reviews[0].items.map((item) => item.range.start.line), [500, 501, 502, 503, 504]);
-  assert.equal(log.reviews[0].options.note, 'Showing the first 1000; run again for the rest');
+  assert.equal(log.reviews[0].options.note, 'Showing the first 5; run again for the rest');
 });
 
 test('the exclusion form does not add a case variant that does not fold to the letter (dotless i)', async () => {
@@ -625,7 +635,7 @@ test('the second pass runs only when it fits the budget left after the review an
   await replaceTerms(tooTight.context);
   assert.equal(tooTight.log.queries.length, 196 + 1, 'no second pass');
   assert.equal(tooTight.log.reviews.length, 0);
-  assert.deepEqual(tooTight.log.toasts, [TOO_MANY_CORRECT_MESSAGE]);
+  assert.deepEqual(tooTight.log.toasts, [stoppedEarlyToast(CALLS_LIMIT)], 'the second pass was skipped for lack of calls, and the toast says so');
 });
 
 test('a dictionary whose every spelling is its replacement searches and finds nothing to replace', async () => {
@@ -811,14 +821,15 @@ test('the second pass searches the earliest-truncated query first and stops star
   assert.equal(log.queries.length, 5);
   assert.deepEqual(log.findOptions.map((options) => options.limit), [48, 48, 1000, 1000, 1000]);
   assert.deepEqual(log.reviews[0].items.map((item) => [item.replacement, item.range.start.line]), [['ZETA', 600]]);
-  assert.equal(log.reviews[0].options.note, 'Showing the first 1000; run again for the rest');
+  // The ignore-case query's second pass was not started: the list ends at its window, and the note says the time stopped it.
+  assert.equal(log.reviews[0].options.note, stoppedEarlyNote(1, TIME_LIMIT));
 });
 
 test('past the time budget after the first pass, no second pass runs and the first-pass result says so', async () => {
   const log = await runReplaceWithFakeClock(800, twoTruncatedQueriesDictionary());
   assert.equal(log.queries.length, 4);
   assert.equal(log.reviews.length, 0);
-  assert.deepEqual(log.toasts, [TOO_MANY_CORRECT_MESSAGE]);
+  assert.deepEqual(log.toasts, [stoppedEarlyToast(TIME_LIMIT)]);
 });
 
 test('with the time to spare, both truncated queries are searched again', async () => {
@@ -839,30 +850,20 @@ test('a spelling equal to its replacement only by Unicode lowercasing is not tak
   assert.deepEqual(log.toasts, [TOO_MANY_CORRECT_MESSAGE]);
 });
 
-test('correct text at a known line start that is not a word start is not shielded: the context edge is not assumed', async () => {
-  // ".NET Platform" at the start of a line is not a whole-word occurrence, so "NET" inside it stays a change.
+test('a replacement that starts with a non-word character shields a spelling inside it, also at the start of a line', async () => {
   const termsMarkdown = dictionary([['.net platform', '.NET Platform'], ['NET', 'Net']]);
-  // 600 lines of correct "Net" fill the window of the first search, so the second pass is needed to reach 1000 changes.
-  const lines = [...createLines(600, 'Net'), '.NET Platform', ...createLines(1000, 'NET')];
-  const { context, log } = createFakeContext({ text: '', lines, termsMarkdown });
+  const { context, log } = createFakeContext({ text: '', lines: ['.NET Platform', 'in .NET Platform and ASP.NET Platform, but NET'], termsMarkdown });
   await replaceTerms(context);
-  // One first-pass query (each replacement is matched by a spelling of its own row, so none is searched again as correct text) and its second pass.
-  assert.equal(distinctQueries(log).length, 2);
-  assert.deepEqual(log.reviews[0].items[0].range, range(600, 1, 4));
-  assert.equal(log.reviews[0].items.length, 1000);
+  // The `NET` of the correct text is not proposed (it would become `.Net Platform`); the standalone one is.
+  assert.deepEqual(log.reviews[0].items.map((item) => [item.replacement, item.range]), [['Net', range(1, 43, 46)]]);
 });
 
-test('correct text at a known line end that is not a word end is not shielded: the context edge is not assumed', async () => {
-  // "Ver 2." ends the line with punctuation, so it is not a whole-word occurrence and "Ver" inside it stays a change.
+test('a replacement that ends with a non-word character shields a spelling inside it, also at the end of a line', async () => {
   const termsMarkdown = dictionary([['ver 2.', 'Ver 2.'], ['Ver', 'Version']]);
-  const termsMarkdownWithFiller = dictionary([['ver 2.', 'Ver 2.'], ['Ver', 'Version'], ['filler', 'Filler']]);
-  // 700 lines of correct "Filler" fill the window of the first search, so the second pass is needed to reach 1000 changes.
-  const lines = [...createLines(700, 'Filler'), 'Ver 2.', ...createLines(1000, 'Ver')];
-  const { context, log } = createFakeContext({ text: '', lines, termsMarkdown: termsMarkdownWithFiller });
+  const { context, log } = createFakeContext({ text: '', lines: ['Ver 2.', 'Ver 2. and Ver 2.5 and Ver'], termsMarkdown });
   await replaceTerms(context);
-  assert.equal(distinctQueries(log).length, 3);
-  assert.deepEqual(log.reviews[0].items[0].range, range(700, 0, 3));
-  assert.equal(log.reviews[0].items.length, 1000);
+  // `Ver` in `Ver 2.5` is not inside the correct text (`2.5` goes on): `Ver 2.` there is a prefix, shielded too, as it ends in a non-word character.
+  assert.deepEqual(log.reviews[0].items.map((item) => [item.replacement, item.range]), [['Version', range(1, 23, 26)]]);
 });
 
 test('a correct row that wins a tie at one range still wins it when the second pass leaves its text out', async () => {
@@ -914,15 +915,38 @@ test('only a truncated query is searched again, with a larger limit each time; t
   assert.equal(log.reviews[0].options.note, 'Showing the first 1000; run again for the rest');
 });
 
-test('a list that already holds 1000 changes needs no second pass, though a query is still truncated', async () => {
+test('a list that holds more than 1000 changes needs no second pass, though a query is still truncated', async () => {
+  const termsMarkdown = dictionary([['Marknode', 'MarkNode'], ['Zeta', 'ZETA', 'yes']]);
   const lines = [...createLines(1000, 'Marknode'), ...createLines(1500, 'MarkNode')];
-  const { context, log } = createFakeContext({ text: '', lines });
+  lines.splice(0, 5, ...createLines(5, 'Marknode Zeta'));
+  const { context, log } = createFakeContext({ text: '', lines, termsMarkdown });
   await replaceTerms(context);
-  // The ignore-case query at 48, the match-case query (not truncated: final), the ignore-case query again at 1000.
-  assert.deepEqual(log.findOptions.map((options) => [options.limit, options.caseSensitive]), [[48, false], [48, true], [1000, false]]);
+  // 1005 changes in the first 1000 lines, all before the last match of the ignore-case query (at its limit of 1000).
   assert.ok(log.queries.every((query) => !query.includes('(?-i:')), 'no second pass');
   assert.equal(log.reviews[0].items.length, 1000);
   assert.equal(log.reviews[0].options.note, 'Showing the first 1000; run again for the rest');
+});
+
+test('exactly 1000 changes in front of 1500 correct matches are known to be all of them: no note', async () => {
+  const lines = [...createLines(1000, 'Marknode'), ...createLines(1500, 'MarkNode')];
+  const { context, log } = createFakeContext({ text: '', lines });
+  await replaceTerms(context);
+  // The ignore-case query (at its limit of 1000, full of changes) is searched again without correct text to learn that nothing more remains.
+  assert.ok(log.queries.some((query) => query.includes('(?-i:')), 'a second pass');
+  assert.equal(log.reviews[0].items.length, 1000);
+  assert.equal(log.reviews[0].options.note, undefined);
+});
+
+test('exactly 1000 changes with a later query that came back truncated at a small limit carry no note', async () => {
+  // 1000 wrong "Marknode" lines, 1000 plain lines, then 60 correct "ZETA" lines: the match-case query is truncated at 48 and
+  // its last match is after the 1000th change, but the 1001st change is not there.
+  const termsMarkdown = dictionary([['Marknode', 'MarkNode'], ['Zeta', 'ZETA', 'yes']]);
+  const lines = [...createLines(1000, 'Marknode'), ...createLines(1000, 'plain'), ...createLines(60, 'ZETA')];
+  const { context, log } = createFakeContext({ text: '', lines, termsMarkdown });
+  await replaceTerms(context);
+  assert.equal(log.reviews[0].items.length, 1000);
+  assert.equal(log.reviews[0].options.note, undefined);
+  assert.equal(log.toasts.length, 0);
 });
 
 test('a document with 1000 changes in a few hundred lines is read to its 1000th change and no further', async () => {
@@ -966,10 +990,10 @@ test('the list is cut where a query that stopped growing is truncated: later mat
   const lines = createLines(200, 'Marknode');
   lines[500 - 300] = 'Marknode';
   lines.push(...createLines(300, 'plain'), 'Zeta');
-  const log = await runReplaceWithFakeClock(3000, { termsMarkdown, lines });
+  const log = await runReplaceWithFakeClock(1500, { termsMarkdown, lines });
   assert.equal(log.queries.length, 2);
   assert.deepEqual(log.reviews[0].items.map((item) => item.range.start.line), Array.from({ length: 48 }, (_, index) => index));
-  assert.equal(log.reviews[0].options.note, 'Showing the first 48; the search stopped early to stay within the time a command may take. Run again for the rest');
+  assert.equal(log.reviews[0].options.note, stoppedEarlyNote(48, TIME_LIMIT));
 });
 
 test('a search that stops growing before it finds a change says so rather than that nothing is to replace', async () => {
@@ -978,7 +1002,7 @@ test('a search that stops growing before it finds a change says so rather than t
   const log = await runReplaceWithFakeClock(3000, { termsMarkdown, lines });
   assert.equal(log.queries.length, 1);
   assert.equal(log.reviews.length, 0);
-  assert.deepEqual(log.toasts, ['The search stopped early to stay within the time a command may take, before finding a change; run Replace terms on a smaller section']);
+  assert.deepEqual(log.toasts, [stoppedEarlyToast(TIME_LIMIT)]);
 });
 
 test('growth stops starting searches past the time budget and the list is the first changes known', async () => {
@@ -989,7 +1013,7 @@ test('growth stops starting searches past the time budget and the list is the fi
   assert.equal(log.queries.length, 3);
   const lastLines = log.reviews[0].items.map((item) => item.range.start.line);
   assert.deepEqual(lastLines, Array.from({ length: 100 }, (_, index) => index));
-  assert.match(log.reviews[0].options.note, /search stopped early/);
+  assert.equal(log.reviews[0].options.note, stoppedEarlyNote(100, TIME_LIMIT));
 });
 
 // ---- the replacement of a term that one of its own spellings already matches -----------------------------------------
@@ -1082,9 +1106,8 @@ test('Replace terms proposes the same first 1000 changes as a search without any
     const overflowed = reference.log.reviews.length > 0 && reference.log.reviews[0].options.note !== undefined;
     casesOver1000 += overflowed ? 1 : 0;
     casesGrown += actual.log.queries.length > new Set(actual.log.queries).size ? 1 : 0;
-    if (overflowed) {
-      assert.equal(actual.log.reviews[0].options.note, 'Showing the first 1000; run again for the rest', `seed ${seed}`);
-    }
+    // The note both ways: present exactly when more than 1000 changes exist, so not for exactly 1000.
+    assert.equal(actual.log.reviews[0]?.options.note, overflowed ? 'Showing the first 1000; run again for the rest' : undefined, `seed ${seed}`);
   }
   assert.ok(casesOver1000 >= 3 && casesGrown >= 3, `the random cases must exercise the growth: ${casesOver1000} over 1000 changes, ${casesGrown} grown`);
 });
@@ -1094,8 +1117,11 @@ test('Find next term selects the same match as a search without any limit, from 
   for (const seed of RANDOM_CASE_SEEDS) {
     const random = createRandom(seed * 7);
     const { termsMarkdown, lines } = createRandomCase(random, 600 + random.int(2400));
-    for (const line of [0, random.int(lines.length), random.int(lines.length), lines.length - 1]) {
-      const selection = { range: range(line, 0, 0), text: '' };
+    const selectionLines = [0, random.int(lines.length), random.int(lines.length), lines.length - 1];
+    for (const [selectionIndex, line] of selectionLines.entries()) {
+      // Half of the selections are inside the line, so some start after a match on their own line.
+      const column = selectionIndex % 2 === 1 ? random.int(lines[line].length + 1) : 0;
+      const selection = { range: range(line, column, column), text: '' };
       const reference = createFakeContext({ text: '', lines, termsMarkdown, selection, ignoreFindLimit: true });
       await findNextTerm(reference.context);
       const actual = createFakeContext({ text: '', lines, termsMarkdown, selection });
@@ -1108,7 +1134,7 @@ test('Find next term selects the same match as a search without any limit, from 
         return { ...result, matches: result.matches.slice(0, 1000), truncated: result.truncated || result.matches.length > 1000 };
       })(referenceFirst1000.context.doc.find);
       await findNextTerm(referenceFirst1000.context);
-      assert.deepEqual(actual.log.selects, referenceFirst1000.log.selects, `seed ${seed} line ${line}`);
+      assert.deepEqual(actual.log.selects, referenceFirst1000.log.selects, `seed ${seed} line ${line} column ${column}`);
       selectionsPastFirstRound += actual.log.queries.length > new Set(actual.log.queries).size ? 1 : 0;
     }
   }
@@ -1129,4 +1155,332 @@ test('Find next term past the last of the first 1000 matches wraps without searc
   await findNextTerm(context);
   assert.deepEqual(log.selects, [range(0, 0, 8)]);
   assert.ok(log.calls <= 6, `${log.calls} calls`);
+});
+
+// ---- Find next term from a selection inside the first matches of a long line --------------------------------------
+
+/** What Find next term selects from `selection`, with the real search and with a search that returns every match (limited to the first 1000 as the command sees them). */
+async function findNextSelections(lines, termsMarkdown, selection) {
+  const actual = createFakeContext({ text: '', lines, termsMarkdown, selection });
+  await findNextTerm(actual.context);
+  const reference = createFakeContext({ text: '', lines, termsMarkdown, selection, ignoreFindLimit: true });
+  const findAll = reference.context.doc.find;
+  reference.context.doc.find = (query, options) => {
+    const result = findAll(query, options);
+    return { ...result, matches: result.matches.slice(0, 1000), truncated: result.truncated || result.matches.length > 1000 };
+  };
+  await findNextTerm(reference.context);
+  return { actual: actual.log, expected: reference.log };
+}
+
+test('Find next term selects the next match when the cursor is after the 49th of 100 matches on one line', async () => {
+  // The first search returns 48 matches. A cursor on the same line after the 49th is not covered by them, and the
+  // line ratio of the lines read to the cursor's line is 1: the search must still grow instead of wrapping to the start.
+  const termsMarkdown = dictionary([['Github', 'GitHub']]);
+  const lines = [Array.from({ length: 100 }, () => 'Github').join(' ')];
+  const { actual } = await findNextSelections(lines, termsMarkdown, { range: range(0, 336, 342), text: 'Github' });
+  assert.deepEqual(actual.selects, [range(0, 343, 349)]);
+});
+
+test('Find next term from each match end and the middle of a long line selects what a search without a limit selects', async () => {
+  const termsMarkdown = dictionary([['Github', 'GitHub']]);
+  for (const [lineCount, perLine] of [[1, 100], [1, 600], [30, 10], [3, 120]]) {
+    const lines = Array.from({ length: lineCount }, () => Array.from({ length: perLine }, () => 'Github').join(' '));
+    for (const line of [0, lineCount - 1]) {
+      for (const matchIndex of [0, 46, 47, 48, 49, 50, 95, perLine - 1]) {
+        const matchStart = matchIndex * 7;
+        for (const column of [matchStart, matchStart + 6, matchStart + 3]) {
+          const selection = { range: range(line, column, column), text: '' };
+          const { actual, expected } = await findNextSelections(lines, termsMarkdown, selection);
+          assert.deepEqual(actual.selects, expected.selects, `${lineCount} lines of ${perLine} matches, selection at ${line}:${column}`);
+        }
+      }
+    }
+  }
+});
+
+test('Find next term run again from the term it selected visits every term once before it wraps', async () => {
+  const termsMarkdown = dictionary([['Marknode; Mark Node', 'MarkNode'], ['Github; Git Hub', 'GitHub']]);
+  const lines = Array.from({ length: 30 }, (_, index) => `Line ${index}: Marknode, Github, Mark Node and Git Hub, then MarkNode with GitHub.`);
+  const visited = [];
+  let selection = null;
+  for (let step = 0; step < 200; step++) {
+    const { context, log } = createFakeContext({ text: '', lines, termsMarkdown, selection });
+    await findNextTerm(context);
+    const [selected] = log.selects;
+    if (visited.length > 0 && comparePositions(selected.start, visited[0]) === 0) {
+      break;
+    }
+    visited.push(selected.start);
+    selection = { range: selected, text: '' };
+  }
+  assert.equal(visited.length, 30 * 6);
+  assert.ok(visited.every((start, index) => index === 0 || comparePositions(visited[index - 1], start) < 0), 'in document order');
+});
+
+// ---- a search that stops early says why ------------------------------------------------------------------------------
+
+test('a second pass that the time budget cuts leaves the list short and the note says the time stopped it', async () => {
+  // 500 changes, 1100 correct matches that fill the window of the ignore-case query, 600 more changes only a second pass reaches.
+  const termsMarkdown = dictionary([['Marknode', 'MarkNode']]);
+  const lines = [...createLines(500, 'Marknode'), ...createLines(1100, 'MarkNode'), ...createLines(600, 'Marknode')];
+  const log = await runReplaceWithFakeClock(1600, { termsMarkdown, lines });
+  assert.equal(log.reviews[0].items.length, 500);
+  assert.equal(log.reviews[0].options.note, stoppedEarlyNote(500, TIME_LIMIT));
+  assert.ok(log.queries.every((query) => !query.includes('(?-i:')), 'no second pass');
+});
+
+test('the first search of a large dictionary stops starting searches past the time budget and finds nothing it can vouch for', async () => {
+  // 67 queries start at the limit of 1000 matches, with no growth round to check the clock.
+  const termsMarkdown = bigSpellingDictionary(66);
+  const { context, log } = createFakeContext({ text: `000${'w'.repeat(900)}`, termsMarkdown });
+  const restoreClock = useFakeClock(context, 1500);
+  try {
+    await replaceTerms(context);
+  } finally {
+    restoreClock();
+  }
+  assert.equal(log.queries.length, 2);
+  assert.equal(log.reviews.length, 0);
+  assert.deepEqual(log.toasts, [stoppedEarlyToast(TIME_LIMIT)]);
+});
+
+test('the time budget counts from the start of the command, not from the first search', async () => {
+  const termsMarkdown = dictionary([['Marknode', 'MarkNode']]);
+  const { context, log } = createFakeContext({ text: '', lines: ['Marknode'], termsMarkdown });
+  let nowMs = 1_000_000;
+  const dateNow = mock.method(Date, 'now', () => nowMs);
+  // Reading the dictionary takes 3.5 s: the clock has passed the budget before any search.
+  const readTable = context.extension.readTable;
+  context.extension.readTable = (path) => { nowMs += 3500; return readTable(path); };
+  try {
+    await replaceTerms(context);
+  } finally {
+    dateNow.mock.restore();
+  }
+  assert.equal(log.queries.length, 0);
+  assert.deepEqual(log.toasts, [stoppedEarlyToast(TIME_LIMIT)]);
+});
+
+test('Find next term whose search stopped before a term after the selection says so instead of wrapping', async () => {
+  const lines = createLines(4000, 'Marknode');
+  const { context, log } = createFakeContext({ text: '', lines, selection: { range: range(400, 0, 8), text: 'Marknode' } });
+  const restoreClock = useFakeClock(context, 1500);
+  try {
+    await findNextTerm(context);
+  } finally {
+    restoreClock();
+  }
+  // Two queries searched (3000 ms), none grown: the first 48 matches end at line 47, before the selection.
+  assert.equal(log.selects.length, 0);
+  assert.deepEqual(log.toasts, [`The search stopped early to stay within ${TIME_LIMIT}, before finding a term after the selection`]);
+});
+
+test('Find next term whose search stopped early still selects a term after the selection that it did find', async () => {
+  const lines = createLines(4000, 'Marknode');
+  const { context, log } = createFakeContext({ text: '', lines, selection: { range: range(10, 0, 8), text: 'Marknode' } });
+  const restoreClock = useFakeClock(context, 1500);
+  try {
+    await findNextTerm(context);
+  } finally {
+    restoreClock();
+  }
+  assert.deepEqual(log.selects, [range(11, 0, 8)]);
+  assert.equal(log.toasts.length, 0);
+});
+
+test('Find next term whose first search was stopped by the time says so', async () => {
+  const { context, log } = createFakeContext({ text: `000${'w'.repeat(900)}`, termsMarkdown: bigSpellingDictionary(199), selection: null });
+  const restoreClock = useFakeClock(context, 1500);
+  try {
+    await findNextTerm(context);
+  } finally {
+    restoreClock();
+  }
+  assert.equal(log.queries.length, 2);
+  assert.equal(log.selects.length, 0);
+  assert.deepEqual(log.toasts, [`The search stopped early to stay within ${TIME_LIMIT}, before finding a term after the selection`]);
+});
+
+// ---- growth stops at the call budget -----------------------------------------------------------------------------------
+
+test('growth stops when the next search would leave no calls for the review and the write', async () => {
+  // 66 queries (the most that start at a small limit) whose growth needs a third round of all of them: the 198 searches
+  // that leave two calls are made, and a 199th would not be.
+  const padding = 'w'.repeat(440);
+  const wrongSpelling = (index) => `q${String(index).padStart(2, '0')}${padding}`;
+  const correctText = (index) => `p${String(index).padStart(2, '0')}${padding}`;
+  const queryCount = 66;
+  const termsMarkdown = dictionary(Array.from({ length: queryCount }, (_, index) => [`${correctText(index)}; ${wrongSpelling(index)}`, correctText(index)]));
+  const lines = [];
+  for (let line = 0; line < 48; line++) {
+    lines.push(Array.from({ length: queryCount }, (_, index) => (line % 4 === 0 ? wrongSpelling(index) : correctText(index))).join(' '));
+  }
+  for (let line = 0; line < 100; line++) {
+    lines.push(Array.from({ length: queryCount }, (_, index) => Array(5).fill(correctText(index)).join(' ')).join(' '));
+  }
+  lines.push(Array.from({ length: queryCount }, (_, index) => wrongSpelling(index)).join(' '));
+  const { context, log } = createFakeContext({ text: '', lines, termsMarkdown });
+  // A clock that does not move: only the call budget can stop the growth.
+  const dateNow = mock.method(Date, 'now', () => 1_000_000);
+  try {
+    await replaceTerms(context);
+  } finally {
+    dateNow.mock.restore();
+  }
+  assert.equal(new Set(log.queries).size, queryCount);
+  assert.equal(log.queries.length, 198);
+  assert.equal(log.calls, 200);
+  assert.equal(log.reviews[0].options.note, stoppedEarlyNote(log.reviews[0].items.length, CALLS_LIMIT));
+});
+
+// ---- a replacement that begins or ends with a non-word character ------------------------------------------------------
+
+/** Runs Replace terms, accepting everything, until a run proposes nothing; returns the lines then and the number of runs that proposed something. */
+async function replaceUntilNothingIsProposed(lines, termsMarkdown, maxRuns = 8) {
+  for (let run = 0; run < maxRuns; run++) {
+    const { context, log } = createFakeContext({ text: '', lines, termsMarkdown });
+    await replaceTerms(context);
+    if (log.reviews.length === 0) {
+      return { lines, proposingRuns: run };
+    }
+  }
+  assert.fail(`still proposing after ${maxRuns} runs: ${JSON.stringify(lines)}`);
+}
+
+test('a replacement that starts with a non-word character is correct text where it stands alone: dotnet; NET -> .NET', async () => {
+  const termsMarkdown = dictionary([['dotnet; NET', '.NET']]);
+  const lines = ['Build it with .NET today, or dotnet, or ASP.NET, or NET.'];
+  const { proposingRuns } = await replaceUntilNothingIsProposed(lines, termsMarkdown);
+  assert.equal(proposingRuns, 1);
+  assert.deepEqual(lines, ['Build it with .NET today, or .NET, or ASP.NET, or .NET.']);
+});
+
+test('a replacement that ends with a non-word character is correct text: Csharp; C -> C# (match case)', async () => {
+  const termsMarkdown = dictionary([['Csharp; C', 'C#', 'yes']]);
+  const lines = ['Written in C# and C and Csharp, not c.'];
+  const { proposingRuns } = await replaceUntilNothingIsProposed(lines, termsMarkdown);
+  assert.equal(proposingRuns, 1);
+  assert.deepEqual(lines, ['Written in C# and C# and C#, not c.']);
+});
+
+test('a replacement with a non-word edge and a word edge: Yahoo; yahoo -> Yahoo!', async () => {
+  const termsMarkdown = dictionary([['Yahoo; yahoo', 'Yahoo!', 'yes']]);
+  const lines = ['Search with Yahoo! or yahoo.'];
+  const { proposingRuns } = await replaceUntilNothingIsProposed(lines, termsMarkdown);
+  assert.equal(proposingRuns, 1);
+  assert.deepEqual(lines, ['Search with Yahoo! or Yahoo!.']);
+});
+
+test('the replacements with a non-word edge are searched in queries of their own without the whole-word option, `\\b` at the word edges only', async () => {
+  const termsMarkdown = dictionary([['dotnet; NET', '.NET'], ['Csharp; C', 'C#', 'yes'], ['Yahoo', 'Yahoo!', 'yes'], ['hash', '#']]);
+  const { context, log } = createFakeContext({ text: 'x', termsMarkdown });
+  await replaceTerms(context);
+  const searches = log.queries.map((query, index) => [query, log.findOptions[index].caseSensitive, log.findOptions[index].wholeWord]);
+  assert.deepEqual(searches.filter(([, , wholeWord]) => !wholeWord), [['(\\bYahoo!)|(\\.NET\\b)|(\\bC\\#)|(\\#)', true, false]]);
+  assert.ok(searches.filter(([, , wholeWord]) => wholeWord).every(([query]) => !query.includes('\\b')));
+});
+
+test('Find next term searches no replacement, so none of them is searched without the whole-word option', async () => {
+  const { context, log } = createFakeContext({ text: 'x', termsMarkdown: dictionary([['dotnet; NET', '.NET']]), selection: null });
+  await findNextTerm(context);
+  assert.deepEqual(log.queries, ['(dotnet)|(NET)']);
+  assert.ok(log.findOptions.every((options) => options.wholeWord));
+});
+
+test('a dictionary of terms with non-word edges reaches a fixed point, with the correct text left alone', async () => {
+  const termsMarkdown = dictionary([
+    ['dotnet; NET', '.NET'], ['Csharp; C', 'C#', 'yes'], ['Yahoo; yahoo', 'Yahoo!', 'yes'], ['cpp', 'C++', 'yes'], ['Qs', '(Q)', 'yes'], ['hello', 'Hello, world!'],
+  ]);
+  const lines = [
+    '.NET dotnet NET C# C Csharp Yahoo! Yahoo yahoo C++ cpp (Q) Qs Hello, world! hello',
+    'ASP.NET and .NET Core, C#9 and C++11, (Q)(Q) and Yahoo!!',
+    ...createLines(70, 'dotnet .NET Csharp C# yahoo Yahoo! cpp C++ hello'),
+  ];
+  const expected = lines.map((line) => line);
+  const { proposingRuns } = await replaceUntilNothingIsProposed(lines, termsMarkdown);
+  assert.equal(proposingRuns, 1, 'one run proposes every change; the next proposes nothing');
+  assert.notDeepEqual(lines, expected);
+  assert.ok(lines.every((line) => !line.includes('..NET') && !line.includes('C##') && !line.includes('!!!')), JSON.stringify(lines.slice(0, 2)));
+});
+
+test('a second pass leaves a replacement with a non-word edge out: 1100 of them do not fill the window', async () => {
+  const termsMarkdown = dictionary([['dotnet', '.NET'], ['Github', 'GitHub']]);
+  const lines = [...createLines(1100, 'Build with .NET'), 'dotnet and Github'];
+  const reference = createFakeContext({ text: '', lines: [...lines], termsMarkdown, ignoreFindLimit: true });
+  await replaceTerms(reference.context);
+  const { context, log } = createFakeContext({ text: '', lines: [...lines], termsMarkdown });
+  await replaceTerms(context);
+  assert.deepEqual(reference.log.reviews[0].items.map((item) => item.range), [range(1100, 0, 6), range(1100, 11, 17)]);
+  assert.deepEqual(log.reviews[0].items.map((item) => item.range), reference.log.reviews[0].items.map((item) => item.range));
+  assert.equal(log.reviews[0].options.note, undefined);
+});
+
+const EDGE_REPLACEMENTS = [(word) => `${word}#`, (word) => `.${word}`, (word) => `(${word})`, (word) => `${word}!`, (word) => `.${word}!`];
+
+/**
+ * A random dictionary whose replacements all begin or end with a non-word character (`Alpha0#`, `.Beta1`, `(Gamma2)`), in
+ * documents dense in the correct text and in wrong spellings. With `withInnerSpelling` a spelling is also the replacement
+ * without its edge (`Alpha0`), as `NET` is for `.NET`: it matches inside every correct text, so the documents are kept short
+ * enough that no query is truncated at 1000 for that.
+ */
+function createRandomEdgeCase(random, lineCount, withInnerSpelling) {
+  const rows = WORD_STEMS.slice(0, 3 + random.int(5)).map((stem, index) => {
+    const word = `${stem[0].toUpperCase()}${stem.slice(1)}${index}`;
+    const replacement = random.pick(EDGE_REPLACEMENTS)(word);
+    const spellings = [`${stem}-${index}`, `${stem.toUpperCase()}-${index}`];
+    if (withInnerSpelling) {
+      spellings.push(word);
+    }
+    return [[...new Set(spellings)].join('; '), replacement, random.int(2) === 0 ? 'yes' : 'no'];
+  });
+  const choices = rows.flatMap(([spellings, replacement]) => [...spellings.split('; '), replacement, replacement]);
+  const lines = [];
+  while (lines.length < lineCount) {
+    const runLength = 1 + random.int(Math.max(2, lineCount / 3));
+    const dense = random.int(2) === 0 ? random.pick(choices) : null;
+    for (let index = 0; index < runLength && lines.length < lineCount; index++) {
+      const perLine = 1 + random.int(3);
+      lines.push(Array.from({ length: perLine }, () => (dense !== null && random.int(4) !== 0 ? dense : random.pick(choices))).join(' and '));
+    }
+  }
+  return { termsMarkdown: dictionary(rows), lines };
+}
+
+test('replacements with non-word edges: the same first 1000 changes as a search without any limit, in dense documents', async () => {
+  let casesGrown = 0;
+  let casesSecondPass = 0;
+  for (const seed of RANDOM_CASE_SEEDS) {
+    const random = createRandom(seed * 13);
+    const { termsMarkdown, lines } = createRandomEdgeCase(random, 800 + random.int(2800), false);
+    const reference = createFakeContext({ text: '', lines: [...lines], termsMarkdown, ignoreFindLimit: true });
+    await replaceTerms(reference.context);
+    const actual = createFakeContext({ text: '', lines: [...lines], termsMarkdown });
+    await replaceTerms(actual.context);
+    const toKeys = (log) => (log.reviews.length === 0 ? [] : log.reviews[0].items.map((item) => `${item.range.start.line}:${item.range.start.column}:${item.replacement}`));
+    assert.deepEqual(toKeys(actual.log), toKeys(reference.log).slice(0, 1000), `seed ${seed}`);
+    assert.equal(actual.log.reviews[0]?.options.note, reference.log.reviews[0]?.options.note, `seed ${seed}`);
+    casesGrown += actual.log.queries.length > new Set(actual.log.queries).size ? 1 : 0;
+    casesSecondPass += actual.log.queries.some((query) => query.includes('(?-i:')) || actual.log.findOptions.filter((options) => options.limit === 1000).length > 0 ? 1 : 0;
+  }
+  assert.ok(casesGrown >= 3 && casesSecondPass >= 3, `the random cases must exercise the growth: ${casesGrown} grown, ${casesSecondPass} at the largest limit`);
+});
+
+test('replacements with non-word edges and a spelling inside them: nothing is proposed inside correct text, and a run again finds nothing', async () => {
+  for (const seed of RANDOM_CASE_SEEDS.slice(0, 12)) {
+    const random = createRandom(seed * 17);
+    const { termsMarkdown, lines } = createRandomEdgeCase(random, 300 + random.int(300), true);
+    const { proposingRuns } = await replaceUntilNothingIsProposed(lines, termsMarkdown, 12);
+    assert.equal(proposingRuns, 1, `seed ${seed}: ${proposingRuns} runs proposed something`);
+  }
+});
+
+test('the note counts the reviewed items when shielded matches fill the window of a truncated query', async () => {
+  // Three changes, then 1100 lines whose `Docs` inside the correct `Google Docs` fill the 1000-match window of the `Docs` query.
+  const termsMarkdown = dictionary([['Google Docs', 'Google Docs'], ['Docs', 'documents'], ['Marknode', 'MarkNode']]);
+  const lines = ['Marknode', 'Marknode', 'Marknode', ...createLines(1100, 'Google Docs')];
+  const { context, log } = createFakeContext({ text: '', lines, termsMarkdown });
+  await replaceTerms(context);
+  assert.equal(log.reviews[0].items.length, 3);
+  assert.equal(log.reviews[0].options.note, 'Showing the first 3; run again for the rest');
 });

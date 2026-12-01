@@ -228,14 +228,20 @@ a dictionary after the user has reviewed each change, and selects the next term.
   `extension.*` reads do not) and a `find` query is at most 1,024 bytes, so `buildReplaceQueries` and `buildFindNextQueries` combine
   the spellings of each case class (`caseSensitive` false or true), longest first, as
   `(spelling1)|(spelling2)|…`, escaped for the Rust `regex` syntax and cut into queries of at most
-  1 KiB. The call uses `regex: true, wholeWord: true, skip: 'code'`, and `groups.byIndex` tells which
+  1 KiB. The call uses `regex: true, wholeWord: true, skip: 'code'` (except the queries of replacements with a non-word edge, below), and `groups.byIndex` tells which
   spelling, hence which term, matched. About one call per kibibyte of spellings: 400 spellings of
   about 20 bytes take a handful of calls. Replace terms also makes a `ui.review` and a
   `doc.replaceText` call, so it refuses a dictionary that needs more than 198 queries (Find next term,
   with its one `ui.select`, more than 199) with a message; Replace terms also searches the
   replacements, which adds to its queries. Whole-word matching means a spelling that
   starts or ends with punctuation matches only where it is glued to a word character (`.NET` inside
-  `ASP.NET`, `C++` inside `C++11`); avoid such spellings.
+  `ASP.NET`, `C++` inside `C++11`); avoid such spellings. A replacement can start or end with
+  punctuation (`.NET`, `C#`, `Yahoo!`): Replace terms searches those, as correct text, in queries
+  of their own without `wholeWord`, with `\b` written only at an edge that is a word character
+  (`(\.NET\b)`, `(\bYahoo!)`, `(\bC\#)`), so `NET` → `.NET` leaves a `.NET` already in the document
+  alone instead of turning it into `..NET` (they match inside `ASP.NET` too, as the correct text
+  that is there). Spellings keep the whole-word rule: giving them the same treatment would change
+  where `C++` and `.NET` match, for every dictionary.
 - **Longer correct text shields a shorter spelling.** The matches of all queries are merged in
   document order and a match overlapping one that starts earlier (or, at the same start, a longer
   one) is dropped before anything else, so the correct `Google Docs` (a spelling of its own row, or
@@ -246,9 +252,13 @@ a dictionary after the user has reviewed each change, and selects the next term.
   replacement, such as `Marknode` for `MarkNode`: that match shields it, and the entry would only
   return each occurrence twice; it stays when a spelling can start inside the replacement and end
   beyond it), so `Node`, `NodeJS` and `node js` → `Node.js` leave the `Node.js` already in the
-  document alone and a run again finds nothing; Find next term does not, because a replacement is
-  not a spelling. A spelling that two rows share (the same text, or in the ignore-case class text
-  that differs only by case) belongs to the first row in every search.
+  document alone, and once the changes are accepted a run again proposes nothing unless a limit
+  below applies (a spelling that can match inside another row's correct text and consume what
+  follows, a search that stopped early); Find next term does not search replacements, because a
+  replacement is not a spelling. A spelling that two rows share (the same text, or in the
+  ignore-case class text that differs only by case) belongs to the first row of its case class in
+  every search; at one range an ignore-case row wins over a match-case one, whichever row comes
+  first.
   Limit: each query consumes text on its own, so a match dropped for overlapping a match of another
   query can hide the next match of its own query. With the rows `Google Docs` → `GDocs` (ignore
   case), `Docs Editor` → `DE` and `Editor Pro` → `EP` (match case) on `Open Google Docs Editor
@@ -271,19 +281,26 @@ a dictionary after the user has reviewed each change, and selects the next term.
   per line (at most 1,000). A search again returns the matches already seen, so it is worth
   getting the `limit` right in one step. It stops as soon as the list holds 1,000 changes, so a
   large document costs about 5,000 returned matches per 1,000 changes when two of three matches
-  are correct text, and about 2,300 when all are changes. A run starts at `limit: 1000` when
-  the dictionary has more than 66 queries (the calls to search again would not fit the 200).
-  Every search counts as a call and Replace terms keeps two for the review and the write. No new
-  search starts 3 s after the run's first one began (the largest, 1,000 matches, takes about
-  0.4 s here, and merging, the review and the write about 0.7 s): the list is then the first
-  changes known, the review says so ("the search stopped early to stay within the time a command
-  may take"), and with no change in it a toast says so instead of "No terms to replace".
+  are correct text, and about 2,300 when all are changes. Replace terms reads on until it knows
+  1,001 changes (so a run with exactly 1,000 carries no note: it knows nothing more remains).
+  A run starts at `limit: 1000` when the dictionary has more than 66 queries (the calls to search
+  again would not fit the 200). Every search counts as a call and Replace terms keeps two for the
+  review and the write. No new search starts 3 s after the command started (the clock starts
+  when the command does, before the dictionary is read, and is checked before every search,
+  between the searches of the first round too; the largest search, 1,000 matches, takes about
+  0.4 s here, and merging, the review and the write about 0.7 s). Past it, or when the calls
+  run out, the list is the first changes known and the review says which limit stopped the
+  search ("the search stopped early to stay within the time a command may take", or "the number of
+  operation calls a command may make"); with no change in it a toast says so instead of "No
+  terms to replace". That also holds for a second pass (below) that was skipped or cut for lack
+  of time or calls. When the time ran out before every query had been searched once, nothing is
+  known to be first and no change is listed.
 - **Run again for the rest.** `doc.find` returns only the first 1,000 matches and has no offset, so
   text that is already correct could fill that window and hide the changes behind it. When the
   list of changes is short of 1,000 and a query comes back `truncated` at `limit: 1000`, Replace
   terms searches it again with the correct text left out, the query that was truncated earliest
   in the document first, while the run's call budget has room for the extra queries, the review
-  and the write, and fewer than 3 s have passed since its first search. A query not searched
+  and the write, and fewer than 3 s have passed since the command started. A query not searched
   again keeps its first-pass matches. The second pass rebuilds each spelling:
   - a case-sensitive spelling that is its replacement is dropped;
   - a case-insensitive spelling that is its replacement up to case (`Marknode` for `MarkNode`)
@@ -310,17 +327,20 @@ a dictionary after the user has reviewed each change, and selects the next term.
   that is still truncated, so it is the first changes in document order, and the review carries
   the note. When no change is left but a query is still truncated Replace terms says so instead
   of "No terms to replace": run it on a smaller section. That happens when a replacement is too
-  long for the variant form or can be entered from inside, when the budget of calls or time had no
-  room for the second pass, and when shielded matches fill the window: the second pass still
-  finds the `Docs` inside every left-out `Google Docs` (they are dropped only afterwards), so
-  1,000 of them leave no room for the `Docs` that is not.
+  long for the variant form or can be entered from inside, and when shielded matches fill the
+  window: the second pass still finds the `Docs` inside every left-out `Google Docs` (they are
+  dropped only afterwards), so 1,000 of them leave no room for the `Docs` that is not. When the
+  budget of calls or time had no room for the second pass, the toast and the note say that
+  instead.
 - **Replace terms** (`src/replace.ts`) calls `collectChanges` over the target's section (`node:
   context.target`) or the whole document: it merges the matches, drops those overlapping an earlier
   one (which `ui.review` refuses) and those equal to their replacement, reviews the rest with
   `ui.review(items, { title: 'Replace terms', applyLabel: 'Replace', note })` where each item is
   `{ range, replacement, label: replacement, detail: note }`, and writes the accepted items with one
   `doc.replaceText`. Past 1,000 changes it reviews the first 1,000 and sets `note` to "Showing the
-  first 1000; run again for the rest"; running it again reviews the rest.
+  first 1000; run again for the rest"; running it again reviews the rest. The number is the count of
+  items reviewed: a list cut short where a query is still truncated (for example when shielded
+  matches fill its window) says "Showing the first 3; run again for the rest".
 - **Find next term** (`src/find-next.ts`) uses the first-pass queries only, so it selects text that is
   already correct as well: the first match that starts at or after the end of `selection.range` (the
   document start when `selection` is `null`), else the first match of the document, with
@@ -328,7 +348,15 @@ a dictionary after the user has reviewed each change, and selects the next term.
   small `limit` first, a truncated query searched again) and stops as soon as the first matches
   include one at or after the selection, so from the start of a large document it makes one search
   per query; past what the first 1,000 matches reach it reads about 2,000 matches to know that, and
-  wraps. It writes nothing.
+  wraps. When the search stops early (the time budget or the calls ran out, as for Replace terms)
+  and no match it knows is at or after the selection, it toasts that the search stopped early
+  rather than wrap to the first term, which would skip the ones in between. Limit: the first
+  1,000 matches are those of the merged list, and a query that came back truncated at 1,000
+  can hold fewer list entries than that when the matches of another case class overlap and
+  replace them (`Node` ignoring case, `Node Node` matching case, on 1,200 lines of `Node
+  Node`: the 1,000 matches of the first query are 500 lines, which are only 500 entries of
+  the list), so a selection past them wraps although a search without limits would still find a
+  term; the same per-query limit as the consumption above.
 
 ## Permissions and approval
 

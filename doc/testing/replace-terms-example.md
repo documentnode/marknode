@@ -19,7 +19,10 @@ Verifies taskhub#1354 (spec FR-18, design "Replace terms example (FR-18)" in doc
 - Node 22, `npm`, from the marknode repo root: `cd extensions && npm ci`.
 - For scenarios 3 and 4: a docstr-app checkout at `origin/main` (throwaway worktree), a sibling
   `karijini` worktree (with `git submodule update --init --recursive`), `appdev config --product-type marknode`,
-  an empty `frontend/dist/index.html`, and `python3 scripts/build_script_host.py --stage all`.
+  an empty `frontend/dist/index.html`, and `python3 scripts/build_script_host.py --stage all`. A fresh docstr-app
+  worktree also needs the generated files `appdev config` and the main checkout's earlier builds leave behind
+  (`src-tauri/tauri.conf.json`, `Info.plist`, `gen/`, `resources/`) and karijini's `cloud_api_client/proto` files;
+  copy them from a main checkout that has built once. The `Package::parse` probe runs with `--features extensions`.
 - For scenario 5: a MarkNode build with extensions (2.3.0 or newer) started on an isolated data
   directory (`KARIJINI_TEST_APP_DATA_DIR=<dir>`, `dev-isolation` build); never your own app data.
 
@@ -44,7 +47,7 @@ Exercises: `examples/replace-terms/src/*.ts`, `scripts/*.js`, `test/replace-term
 1. `cd extensions && node --test test/replace-terms.test.mjs test/pack.test.mjs`. Expected: all pass.
 2. Review the fake against `types/marknode.d.ts`: `find` options (`regex`, `wholeWord`, `caseSensitive`, `skip: 'code'`, `node`),
    `groups.byIndex` (`''` for a group that did not take part), `ui.review`/`ui.select`/`replaceText` shapes,
-   and that every backslash escape written is one the Rust `regex` crate accepts (punctuation only).
+   and that every backslash escape written is one the Rust `regex` crate accepts (punctuation, and `\b` in the queries of replacements that begin or end with a non-word character, which are searched with `wholeWord: false`).
 
 ### 3. The app agrees with the packer
 
@@ -83,12 +86,13 @@ Exercises: `scripts/replace.js`, `scripts/find-next.js`, `src/terms.ts` (`search
    Drive `replace.js` through `Host` as in scenario 4, `ui.review` accepting every item, and record per run: `find` calls, matches returned, `find` seconds, wall seconds.
 3. Expected (release bridge, Apple silicon, an otherwise idle machine): every run ends `Done` with no error; 600 items at N = 600 (one per line), 1000 items from N = 1000 up, in
    document order, with the note "Showing the first 1000; run again for the rest" from N = 1200; 21 `find` calls (11 with `limit: 48`, then 10 with the limit each needs);
-   2,300 to 5,000 matches returned; wall time about 2.0 s (600 lines), 2.6 s (1,000), 2.8 s (1,200), 3.0 s (1,500), 3.2 s (2,000 and 3,000), 3.4 s (10,000).
+   2,300 to 5,000 matches returned; wall time about 2.1 to 3.0 s (600 to 1,200 lines), 3.3 s (1,500), 3.4 s (2,000 and 3,000), 3.6 to 3.9 s (10,000), with
+   about ±0.5 s of run-to-run noise; there is no note at exactly 1,000 changes (N = 1,000).
    Before the growing searches the same documents ran into `limit-time` from 2,000 lines up (the first search alone returned up to 17 x 1000 matches).
-   With the debug bridge (as in scenario 4) the run takes 2.3 s (600 lines) to 4.1 s (3,000 lines) and the 21 `find` calls cost 0.4 to 1.0 s of it. At 10,000 lines each debug `find`
-   takes about 0.12 s, the run stops starting searches at 3 s, reviews the first changes known (about 200) with the note "the search stopped early to stay within the time a command may take",
-   and still ends `Done`: no `limit-time`.
-4. The same with every line `<name lowercase> and <name lowercase> and <Name without spaces>` (all wrong): 22 `find` calls, about 2,300 matches returned, 2.1 to 2.3 s at 1,000 to 10,000 lines.
+   With the debug bridge (as in scenario 4) each `find` is slower, so from about 2,000 lines the run stops starting searches at 3 s (counted from the start of the command),
+   reviews the first changes known (about 150 to 260) with the note "Showing the first N; the search stopped early to stay within the time a command may take. Run again for the rest",
+   and still ends `Done` within about 2.5 to 3.9 s: no `limit-time`.
+4. The same with every line `<name lowercase> and <name lowercase> and <Name without spaces>` (all wrong): 22 `find` calls, about 2,300 matches returned, 2.3 to 2.5 s at 600 to 10,000 lines.
 5. `find-next.js` with the selection at no selection / the middle line / the last line: 11 calls and 0.4 to 0.5 s from the start; 21 calls and about 1.1 to 1.3 s when the selection is past
    what the first 1000 matches reach (the command wraps to the first match, as it did when every query was searched for 1000 matches); never an error.
 
@@ -102,7 +106,8 @@ Start at: MarkNode (2.3.0+) on an isolated data directory with a document contai
 4. Run **Find next term** from the command picker (typing `/` replaces a selected term, so after the first run use the picker or **Run Again**) repeatedly. Expected: each term is selected in turn, text already correct (`MarkNode`, `GitHub`) included, wrapping after the last; with no terms, toast "No terms found".
 5. Run again for the rest: paste 1,500 lines of `Marknode`, run **Replace terms** and press **Replace**. Expected: the first review lists 1,000 changes with the note "Showing the first 1000; run again for the rest". Run it again. Expected: 500 changes, no note; after **Replace**, a third run toasts "No terms to replace".
 6. Nested terms: add rows `google docs; Google docs` → `Google Docs` and `Docs` → `documents` to `terms.md`, and type `Open Google Docs and the Docs folder.` Run **Replace terms**. Expected: one change, the second `Docs`; the `Docs` inside `Google Docs` is not offered.
-7. **Data > terms.md > Open**, delete the table, save, run either command. Expected: failure message "The dictionary data/terms.md has no table with Find and Replace with columns".
+7. Replacements with a non-word edge: add rows `dotnet; NET` → `.NET`, `Csharp; C` → `C#` (match case `yes`) and `Yahoo; yahoo` → `Yahoo!` (match case `yes`) to `terms.md`, and type `Build with .NET and dotnet, in C# and Csharp, on Yahoo! and yahoo.` Run **Replace terms** and press **Replace**, then run it again. Expected: the first review lists `dotnet`, `Csharp` and `yahoo` only (the existing `.NET`, `C#` and `Yahoo!` are correct text and are not offered, `NET` inside `.NET` included); the second run toasts "No terms to replace".
+8. **Data > terms.md > Open**, delete the table, save, run either command. Expected: failure message "The dictionary data/terms.md has no table with Find and Replace with columns".
 
 ## Cleanup
 

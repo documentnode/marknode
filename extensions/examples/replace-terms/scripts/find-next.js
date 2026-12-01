@@ -64,14 +64,38 @@ function buildPlainEntry(term, spelling) {
   const group = `(${escapeForRustRegex(spelling)})`;
   return { term, spelling, group, plainBytes: utf8Length(group) };
 }
-function packEntries(entries, caseSensitive) {
+function hasNonWordEdge(text) {
+  const characters = [...text];
+  return !isWordCharacter(characters[0]) || !isWordCharacter(characters[characters.length - 1]);
+}
+function buildEdgeReplacementEntry(term) {
+  const characters = [...term.replacement];
+  const escaped = escapeForRustRegex(term.replacement);
+  const group = `(${isWordCharacter(characters[0]) ? "\\b" : ""}${escaped}${isWordCharacter(characters[characters.length - 1]) ? "\\b" : ""})`;
+  return { term, spelling: term.replacement, group, plainBytes: utf8Length(`(${escaped})`) };
+}
+function buildEdgeReplacementEntries(terms) {
+  const entries = [];
+  const textsSeen = /* @__PURE__ */ new Set();
+  for (const term of terms) {
+    if (hasNonWordEdge(term.replacement) && !textsSeen.has(term.replacement)) {
+      textsSeen.add(term.replacement);
+      const entry = buildEdgeReplacementEntry(term);
+      if (utf8Length(entry.group) <= MAX_QUERY_BYTES) {
+        entries.push(entry);
+      }
+    }
+  }
+  return entries;
+}
+function packEntries(entries, caseSensitive, wholeWord) {
   const queries = [];
   const sorted = [...entries].sort((a, b) => b.plainBytes - a.plainBytes);
   let current = [];
   let currentBytes = 0;
   const flush = () => {
     if (current.length > 0) {
-      queries.push({ query: current.map(({ group }) => group).join("|"), caseSensitive, entries: current });
+      queries.push({ query: current.map(({ group }) => group).join("|"), caseSensitive, wholeWord, entries: current });
     }
     current = [];
     currentBytes = 0;
@@ -113,31 +137,33 @@ function buildEntriesOfCaseClass(terms, caseSensitive, shieldReplacements, terms
   }
   if (caseSensitive && shieldReplacements) {
     for (const term of terms) {
-      if (!termsWithoutReplacementEntry.has(term) && utf8Length(`(${escapeForRustRegex(term.replacement)})`) <= MAX_QUERY_BYTES) {
+      if (!termsWithoutReplacementEntry.has(term) && !hasNonWordEdge(term.replacement) && utf8Length(`(${escapeForRustRegex(term.replacement)})`) <= MAX_QUERY_BYTES) {
         addEntry(term, term.replacement);
       }
     }
   }
   return entries;
 }
-function findTermsMatchingOwnReplacement(ignoreCaseEntries, matchCaseEntries) {
+function findTermsMatchingOwnReplacement(ignoreCaseEntries, matchCaseEntries, edgeReplacementEntries) {
   const startsInsideAndEndsBeyond = createStartsInsideAndEndsBeyondCheck([
-    ...ignoreCaseEntries.map(({ spelling }) => ({ spelling, caseSensitive: false })),
-    ...matchCaseEntries.map(({ spelling }) => ({ spelling, caseSensitive: true }))
+    ...ignoreCaseEntries.map(({ spelling }) => ({ spelling, caseSensitive: false, wholeWord: true })),
+    ...matchCaseEntries.map(({ spelling }) => ({ spelling, caseSensitive: true, wholeWord: true })),
+    ...edgeReplacementEntries.map(({ spelling }) => ({ spelling, caseSensitive: true, wholeWord: false }))
   ]);
-  return new Set(ignoreCaseEntries.filter(({ spelling, term }) => isEqualUpToCase(spelling, term.replacement) && !startsInsideAndEndsBeyond(term.replacement)).map(({ term }) => term));
+  return new Set(ignoreCaseEntries.filter(({ spelling, term }) => isEqualUpToCase(spelling, term.replacement) && !hasNonWordEdge(term.replacement) && !startsInsideAndEndsBeyond(term.replacement)).map(({ term }) => term));
 }
 function buildQueries(terms, callsBesidesSearches, shieldReplacements) {
   const noTerms = /* @__PURE__ */ new Set();
   const ignoreCaseEntries = buildEntriesOfCaseClass(terms, false, shieldReplacements, noTerms);
   let matchCaseEntries = buildEntriesOfCaseClass(terms, true, shieldReplacements, noTerms);
+  const edgeReplacementEntries = shieldReplacements ? buildEdgeReplacementEntries(terms) : [];
   if (shieldReplacements) {
-    const termsMatchingOwnReplacement = findTermsMatchingOwnReplacement(ignoreCaseEntries, matchCaseEntries);
+    const termsMatchingOwnReplacement = findTermsMatchingOwnReplacement(ignoreCaseEntries, matchCaseEntries, edgeReplacementEntries);
     if (termsMatchingOwnReplacement.size > 0) {
       matchCaseEntries = buildEntriesOfCaseClass(terms, true, shieldReplacements, termsMatchingOwnReplacement);
     }
   }
-  const queries = [...packEntries(ignoreCaseEntries, false), ...packEntries(matchCaseEntries, true)];
+  const queries = [...packEntries(ignoreCaseEntries, false, true), ...packEntries(matchCaseEntries, true, true), ...packEntries(edgeReplacementEntries, true, false)];
   const maxSearches = MAX_OPERATION_CALLS - callsBesidesSearches;
   if (queries.length > maxSearches) {
     throw new Error(`The dictionary data/terms.md needs ${queries.length} searches, but a run can make at most ${maxSearches} (${callsBesidesSearches === 1 ? "one more operation is" : `${callsBesidesSearches} more operations are`} needed to show and apply the changes); remove some spellings`);
@@ -170,9 +196,9 @@ function isEqualUpToCase(spelling, replacement) {
 }
 function createStartsInsideAndEndsBeyondCheck(searchedSpellings) {
   const spellingsByFirstUnit = /* @__PURE__ */ new Map();
-  for (const { spelling, caseSensitive } of searchedSpellings) {
+  for (const { spelling, caseSensitive, wholeWord } of searchedSpellings) {
     const folded = caseSensitive ? spelling : spelling.toLowerCase();
-    const key = `${caseSensitive ? "s" : "i"}${folded.charAt(0)}`;
+    const key = `${wholeWord ? "" : "e"}${caseSensitive ? "s" : "i"}${folded.charAt(0)}`;
     const sameKey = spellingsByFirstUnit.get(key);
     if (sameKey === void 0) {
       spellingsByFirstUnit.set(key, [{ length: spelling.length, folded }]);
@@ -192,10 +218,15 @@ function createStartsInsideAndEndsBeyondCheck(searchedSpellings) {
     let previousIsWord = false;
     for (const character of text) {
       const isWord = isWordCharacter(character);
-      if (offset > 0 && isWord !== previousIsWord && !found) {
+      if (offset > 0 && !found) {
         const tail = text.slice(offset);
         const foldedTail = tail.toLowerCase();
-        found = startsWithTail(`s${tail.charAt(0)}`, tail, tail.length) || startsWithTail(`i${foldedTail.charAt(0)}`, foldedTail, tail.length);
+        if (isWord !== previousIsWord) {
+          found = startsWithTail(`s${tail.charAt(0)}`, tail, tail.length) || startsWithTail(`i${foldedTail.charAt(0)}`, foldedTail, tail.length);
+        }
+        if (!found && (isWord !== previousIsWord || !isWord)) {
+          found = startsWithTail(`es${tail.charAt(0)}`, tail, tail.length);
+        }
       }
       previousIsWord = isWord;
       offset += character.length;
@@ -207,8 +238,11 @@ function createStartsInsideAndEndsBeyondCheck(searchedSpellings) {
 function comparePositions(a, b) {
   return a.line !== b.line ? a.line - b.line : a.column - b.column;
 }
+function describeSearchLimit(reason) {
+  return reason === "time" ? "the time a command may take" : "the number of operation calls a command may make";
+}
 function runQuery(doc, query, node, limit = MAX_MATCHES) {
-  const options = { regex: true, wholeWord: true, caseSensitive: query.caseSensitive, skip: "code", limit, ...node === void 0 ? {} : { node } };
+  const options = { regex: true, wholeWord: query.wholeWord, caseSensitive: query.caseSensitive, skip: "code", limit, ...node === void 0 ? {} : { node } };
   const result = doc.find(query.query, options);
   const matches = [];
   for (const match of result.matches) {
@@ -245,6 +279,9 @@ function isWordCharacter(character) {
   }
   return /[\p{Alphabetic}\p{M}\p{Nd}\p{Pc}]/u.test(character);
 }
+function listTruncatedRunsEarliestFirst(runs) {
+  return runs.filter((run) => run.truncated && run.matches.length > 0).sort((a, b) => comparePositions(a.matches[a.matches.length - 1].range.start, b.matches[b.matches.length - 1].range.start));
+}
 function findTruncationCutoff(runs) {
   let cutoff = null;
   for (const { matches, truncated } of runs) {
@@ -260,54 +297,67 @@ function listValidPrefix(found, runs, dropped) {
   const resolved = resolveOverlaps(cutoff === null ? found : found.filter((match) => match.range.start.line < cutoff.line || match.range.start.line === cutoff.line && match.range.start.column <= cutoff.column));
   return { matches: dropped === void 0 ? resolved : resolved.filter((match) => !dropped(match)), isCut: cutoff !== null };
 }
-function listValidMatches(found, runs) {
-  return listValidPrefix(found, runs);
-}
-function toCollectedMatches({ matches, isCut }, searchStoppedEarly) {
+function toCollectedMatches({ matches, isCut }, searchStopReason) {
   return {
     matches: matches.slice(0, MAX_MATCHES).map(({ range, text, term }) => ({ range, text, term })),
     moreMayRemain: isCut || matches.length > MAX_MATCHES,
-    searchStoppedEarly
+    searchStopReason
   };
 }
 function chooseFirstSearchLimit(queryCount, callsBesidesSearches) {
   const spareCalls = MAX_OPERATION_CALLS - callsBesidesSearches - queryCount;
   return spareCalls >= RESERVED_SEARCH_ROUNDS * queryCount ? FIRST_SEARCH_LIMIT : MAX_MATCHES;
 }
-function growLimit(run, targetLine) {
+function isPastDeadline(startedAtMs) {
+  return Date.now() - startedAtMs >= NEW_SEARCH_START_DEADLINE_MS;
+}
+function findSearchStopReason(startedAtMs, callsMade, callsBesidesSearches) {
+  if (isPastDeadline(startedAtMs)) {
+    return "time";
+  }
+  return callsMade + 1 + callsBesidesSearches > MAX_OPERATION_CALLS ? "calls" : null;
+}
+function nextLimit(run, targetLine) {
   const lastLine = run.matches[run.matches.length - 1].range.start.line;
   const estimated = Math.ceil(run.matches.length * (targetLine + 1) / (lastLine + 1));
   return Math.min(MAX_MATCHES, Math.max(estimated, run.limit + SEARCH_LIMIT_MIN_STEP));
 }
-function searchAdaptively(doc, queries, node, startedAtMs, callsBesidesSearches, listValid, shortfallOf) {
+function searchAdaptively({ doc, queries, node, startedAtMs, callsBesidesSearches, listValid, shortfallOf }) {
   const firstLimit = chooseFirstSearchLimit(queries.length, callsBesidesSearches);
-  const runs = queries.map((query) => runQuery(doc, query, node, firstLimit));
+  const runs = [];
+  for (const query of queries) {
+    if (isPastDeadline(startedAtMs)) {
+      return { runs, valid: { matches: [], isCut: true }, enough: false, stopReason: "time", callsMade: runs.length };
+    }
+    runs.push(runQuery(doc, query, node, firstLimit));
+  }
   let callsMade = queries.length;
   for (; ; ) {
     const valid = listValid(runs);
     const shortfall = shortfallOf(valid.matches);
     if (shortfall <= 1) {
-      return { runs, valid, enough: true, stoppedEarly: false, callsMade };
+      return { runs, valid, enough: true, stopReason: null, callsMade };
     }
     const cutoff = findTruncationCutoff(runs);
-    const truncated = runs.filter((run) => run.truncated && run.matches.length > 0);
+    const truncated = listTruncatedRunsEarliestFirst(runs);
     const reachableLine = Math.min(...truncated.filter((run) => run.limit >= MAX_MATCHES).map((run) => run.matches[run.matches.length - 1].range.start.line));
     const targetLine = cutoff === null ? 0 : Math.min(reachableLine, Math.max(cutoff.line + 1, Math.ceil((cutoff.line + 1) * shortfall * SEARCH_TARGET_MARGIN)));
-    const growable = truncated.filter((run) => run.limit < MAX_MATCHES && run.matches[run.matches.length - 1].range.start.line < targetLine).sort((a, b) => comparePositions(a.matches[a.matches.length - 1].range.start, b.matches[b.matches.length - 1].range.start));
+    const growable = truncated.filter((run) => run.limit < MAX_MATCHES && run.matches[run.matches.length - 1].range.start.line < targetLine);
     if (growable.length === 0) {
-      return { runs, valid, enough: false, stoppedEarly: false, callsMade };
+      return { runs, valid, enough: false, stopReason: null, callsMade };
     }
     for (const run of growable) {
-      if (Date.now() - startedAtMs >= NEW_SEARCH_START_DEADLINE_MS || callsMade + 1 + callsBesidesSearches > MAX_OPERATION_CALLS) {
-        return { runs, valid: listValid(runs), enough: false, stoppedEarly: true, callsMade };
+      const stopReason = findSearchStopReason(startedAtMs, callsMade, callsBesidesSearches);
+      if (stopReason !== null) {
+        return { runs, valid: listValid(runs), enough: false, stopReason, callsMade };
       }
-      runs[runs.indexOf(run)] = runQuery(doc, run.query, node, growLimit(run, targetLine));
+      runs[runs.indexOf(run)] = runQuery(doc, run.query, node, nextLimit(run, targetLine));
       callsMade += 1;
     }
   }
 }
-function findTermMatches(doc, queries, selectionEnd, node) {
-  const listValid = (runs) => listValidMatches(runs.flatMap((run) => run.matches), runs);
+function findTermMatches(doc, queries, selectionEnd, { node, startedAtMs = Date.now() } = {}) {
+  const listValid = (runs) => listValidPrefix(runs.flatMap((run) => run.matches), runs);
   const shortfallOf = (valid2) => {
     const seen = valid2.slice(0, MAX_MATCHES);
     const last = seen[seen.length - 1];
@@ -315,23 +365,31 @@ function findTermMatches(doc, queries, selectionEnd, node) {
       return 1;
     }
     const countShortfall = MAX_MATCHES / Math.max(1, seen.length);
-    return last === void 0 ? countShortfall : Math.min(countShortfall, (selectionEnd.line + 1) / (last.range.start.line + 1));
+    if (last === void 0) {
+      return countShortfall;
+    }
+    return Math.max(1 + 1 / seen.length, Math.min(countShortfall, (selectionEnd.line + 1) / (last.range.start.line + 1)));
   };
-  const { valid, stoppedEarly } = searchAdaptively(doc, queries, node, Date.now(), FIND_NEXT_CALLS_BESIDES_SEARCHES, listValid, shortfallOf);
-  return toCollectedMatches(valid, stoppedEarly);
+  const { valid, stopReason } = searchAdaptively({ doc, queries, node, startedAtMs, callsBesidesSearches: FIND_NEXT_CALLS_BESIDES_SEARCHES, listValid, shortfallOf });
+  return toCollectedMatches(valid, stopReason);
 }
 
 // examples/replace-terms/src/find-next.ts
 async function find_next_default(context) {
+  const startedAtMs = Date.now();
   const queries = buildFindNextQueries(loadTerms(context.extension));
   const selectionEnd = context.selection?.range.end ?? { line: 0, column: 0 };
-  const { matches } = findTermMatches(context.doc, queries, selectionEnd);
+  const { matches, searchStopReason } = findTermMatches(context.doc, queries, selectionEnd, { startedAtMs });
+  const matchAtOrAfterSelection = matches.find(({ range }) => comparePositions(range.start, selectionEnd) >= 0);
+  if (matchAtOrAfterSelection === void 0 && searchStopReason !== null) {
+    context.ui.toast(`The search stopped early to stay within ${describeSearchLimit(searchStopReason)}, before finding a term after the selection`);
+    return;
+  }
   if (matches.length === 0) {
     context.ui.toast("No terms found");
     return;
   }
-  const nextMatch = matches.find(({ range }) => comparePositions(range.start, selectionEnd) >= 0) ?? matches[0];
-  context.ui.select(nextMatch.range);
+  context.ui.select((matchAtOrAfterSelection ?? matches[0]).range);
 }
 export {
   find_next_default as default
