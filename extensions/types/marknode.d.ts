@@ -226,6 +226,23 @@ export interface ReviewOptions {
   note?: string;
 }
 
+/** One clickable row of a `ui.report`. */
+export interface ReportItem {
+  /** The text the row leads to, for example a `doc.find` match's `range`; text this run has not changed. All items share one version. */
+  range: TextRange;
+  /** Cut to 200 characters. */
+  label: string;
+  /** Cut to 200 characters. */
+  detail?: string;
+}
+
+/** `title` is cut to 80 characters; without it the tab shows the command title. */
+export interface ReportOptions {
+  title?: string;
+  /** At most 1000. */
+  items?: readonly ReportItem[];
+}
+
 /**
  * The selection the command was invoked with: the editor's main selection (its cursor when empty).
  * The `/` menu opens only at the start of a line (after any indentation) and typing the `/` replaces
@@ -251,6 +268,8 @@ export interface Ui {
   toast(message: string): void;
   /** Shows proposed changes to tick; returns the accepted items exactly as passed, in document order, or `null`. */
   review<T extends ReviewItem>(items: readonly T[], options?: ReviewOptions): T[] | null;
+  /** Shows Markdown (at most 64 KiB), and optionally clickable items, in a Report tab that stays open; returns at once. */
+  report(markdown: string, options?: ReportOptions): void;
   /** Records where the selection goes when the run ends; a later call replaces an earlier one. */
   select(range: TextRange): void;
 }
