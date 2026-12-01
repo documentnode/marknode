@@ -85,16 +85,34 @@ Exercises: `scripts/replace.js`, `scripts/find-next.js`, `src/terms.ts` (`search
    Document of N lines, each `<Name> and <name lowercase> and <Name>` (two of three matches are already correct), N = 600, 1000, 1200, 1500, 2000, 3000, 10000.
    Drive `replace.js` through `Host` as in scenario 4, `ui.review` accepting every item, and record per run: `find` calls, matches returned, `find` seconds, wall seconds.
 3. Expected (release bridge, Apple silicon, an otherwise idle machine): every run ends `Done` with no error; 600 items at N = 600 (one per line), 1000 items from N = 1000 up, in
-   document order, with the note "Showing the first 1000; run again for the rest" from N = 1200; 21 `find` calls (11 with `limit: 48`, then 10 with the limit each needs);
-   2,300 to 5,000 matches returned; wall time about 3.3 to 3.8 s at every size (the per-match context checks of the replacement cost about 0.5 s over the earlier 2.1 to 3.5 s), with
-   about ±0.5 s of run-to-run noise. At 10,000 lines the 21st search sometimes would start after the 3 s start deadline: that run reviews about 300 changes (299 measured) with the note "Showing the first 299; the search stopped early to stay within the time a command may take. Run again for the rest" and ends `Done` at about 3.3 s, the other runs the 1000 changes; both are correct; there is no note at exactly 1,000 changes (N = 1,000).
+   document order, with the note "Showing the first 1000; run again for the rest" from N = 1200; 17 `find` calls (11 with `limit: 48`, then 6 with the limit each needs);
+   2,100 to 4,700 matches returned; wall time 1.4 s at N = 600, 2.0 s at N = 1000 and 2.0 to 2.3 s from N = 1200 (`find` answered by the app's search code through a release `rt-probe-engine`; about ±0.2 s of run-to-run noise), of which
+   0.3 s is the time to the first `find`: reading the dictionary (0.04 s) and building its 11 queries (0.25 s); the rest is carrying the matches from `find` to the script (about 0.3 ms each, 1.4 s for 4,700) and merging them
+   and building the review. No run comes near the 3 s start deadline, so none stops early; there is no note at exactly 1,000 changes (N = 1,000).
+   The same documents took 2.3 to 3.4 s with 21 `find` calls (11 with `limit: 48`, then 10) when the first `find` came 1.1 s after the start, 0.45 s of it in checks of each replacement against every spelling
+   (`createContainsSpellingCheck`, since removed); at 10,000 lines the 21st search sometimes started after the 3 s deadline then, and that run reviewed about 300 changes with a note that the search stopped early.
    Before the growing searches the same documents ran into `limit-time` from 2,000 lines up (the first search alone returned up to 17 x 1000 matches).
    With the debug bridge (as in scenario 4) each `find` is slower, so from about 2,000 lines the run stops starting searches at 3 s (counted from the start of the command),
    reviews the first changes known (about 150 to 300; up to about 500 with the all-wrong document at 10,000 lines) with the note "Showing the first N; the search stopped early to stay within the time a command may take. Run again for the rest",
    and still ends `Done` within about 2.5 to 3.9 s: no `limit-time`.
-4. The same with every line `<name lowercase> and <name lowercase> and <Name without spaces>` (all wrong): 22 `find` calls, about 2,300 matches returned, 2.5 to 2.9 s at 600 to 10,000 lines.
-5. `find-next.js` with the selection at no selection / the middle line / the last line: 11 calls and 0.4 to 0.5 s from the start (0.56 s at 10,000 lines); 21 calls and about 1.1 to 1.2 s (1.39 s at 10,000 lines) when the selection is past
+4. The same with every line `<name lowercase> and <name lowercase> and <Name without spaces>` (all wrong): 22 `find` calls, about 2,100 matches returned, 1.4 s at 600 to 10,000 lines.
+5. `find-next.js` with the selection at no selection / the middle line / the last line: 11 calls and 0.4 s from the start (0.2 s to the first `find`); 21 calls and about 1.1 to 1.2 s (1.39 s at 10,000 lines) when the selection is past
    what the first 1000 matches reach (the command wraps to the first match, as it did when every query was searched for 1000 matches); never an error.
+6. Time to the first `find` (reading the dictionary and building the queries; `find` answered with no match, one `find` per query, no document), for a dictionary in the shape of the shipped one (`<Name>` with the spellings `<name lowercase>` and `<NameWithoutSpaces>`, 200 rows) and for larger ones;
+   each is the same dictionary for every build compared. Expected (Apple silicon, an otherwise idle machine; the script host runs QuickJS in a wasm interpreter, two orders of magnitude slower than Node for this work, so a row costs about 1.1 to 1.5 ms):
+
+   | Dictionary | `find` calls | Before (5516022) | Before (bed0b4f) | Now |
+   | --- | --- | --- | --- | --- |
+   | 200 rows, shipped shape (400 spellings) | 11 | 0.63 s | 1.07 s | 0.31 s |
+   | 300 rows `microsoft product N; msproductN` | 12 | 0.73 s | 2.09 s | 0.41 s |
+   | 400 rows, the same | 16 | 0.97 s | stopped early (3 s deadline) | 0.53 s |
+   | 600 rows, the same | 24 (23 before) | 1.44 s | `limit-time` | 0.79 s |
+   | 600 rows of random words starting with `s` (two spellings each) | 25 (24 before) | 1.24 s | stopped early | 0.71 s |
+   | 1200 rows of random words (2,400 spellings) | 44 | stopped early | stopped early | 1.34 s |
+   | 2400 rows of random words (4,800 spellings) | 87 | `limit-time` | `limit-time` | 2.7 s |
+
+   Every dictionary up to 2400 rows reaches its first `find`, and none ends in `limit-time`. The 2400 rows leave only 0.3 s of the 3 s start deadline, so in a large document the run stops
+   before it has searched every query and the toast says so; a dictionary of 1200 rows (1.3 s) is searched in full.
 
 ### 5. In the app (manual; not run unattended)
 

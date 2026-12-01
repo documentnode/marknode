@@ -247,8 +247,16 @@ a dictionary after the user has reviewed each change, and selects the next term.
   lies inside it (whole-word, without regard to case): `.Net` has the spelling `NET`, so it becomes
   `.NET`; the `.net` of `help@example.net` has none of `dotnet`, so for the row `dotnet` → `.NET`
   it is left alone (as is `go` for `Golang` → `Go`, or `Email` for `E-mail; e-mail` → `email`): it is
-  correct up to case, and still shields what it covers. These queries come after the ones of the
-  spellings (those of Match case `no` rows first), so a spelling's match wins at one range. A replacement made of punctuation only (`—`, `&`)
+  correct up to case, and still shields what it covers. The queries come in this order: the spellings
+  of the Match case `no` rows; the replacements of those rows (whole-word) and their spellings that are
+  their replacement up to case (`Marknode` for `MarkNode`), each in queries of their own, with no
+  other spelling in them; their replacements with a non-word edge; the spellings and exact
+  replacements of the Match case `yes` rows; their replacements with a non-word edge. At one range
+  the earlier query wins, so a spelling's match wins over the implicit spelling of a replacement,
+  and a Match case `no` row over a Match case `yes` one, except that a match correct up to case
+  yields: with `WiFi` → `Wi-Fi` and the Match case `yes` row `WI-FI` → `Wi-Fi`, the `WI-FI` of a
+  text is replaced (the first row finds it only correct up to case), while `Docs`, the replacement
+  of `foo` → `Docs` itself, is not replaced by a Match case `yes` row `Docs` → `documents`. A replacement made of punctuation only (`—`, `&`)
   matches every occurrence of it, wherever it stands, and each occurrence is a match returned: it costs
   search volume in a large document, so prefer a replacement with a word in it. Spellings keep the
   whole-word rule: giving them the same treatment would change where `C++` and `.NET` match, for
@@ -258,27 +266,33 @@ a dictionary after the user has reviewed each change, and selects the next term.
   one) is dropped before anything else, so the correct `Google Docs` (a spelling of its own row, or
   an identity row such as `Google Docs` → `Google Docs`) keeps a row for `Docs` from proposing a
   change inside it. Only then are matches equal to their replacement dropped. Replace terms also
-  searches every row's replacement as correct text (an extra entry in the case class of its row: for
-  a Match case `no` row an implicit spelling in the ignore-case queries, so a case variant such as
-  `node.js` is matched whole and proposed as `Node.js` instead of being searched for `node`; for a
-  Match case `yes` row an exact entry in the match-case queries). It is left out when a spelling of
-  the same row in the ignore-case class already matches the replacement, such as `Marknode` for
-  `MarkNode`: that match shields it, and the entry would only return each occurrence twice. A Match
-  case `no` replacement that a spelling of any query lies inside, or can start inside and end
-  beyond, also gets an exact entry in the match-case queries (one call more when there was none):
-  a spelling dropped for overlapping an earlier match still consumes text in its own query, and
-  the implicit spelling in the ignore-case query would miss the replacement it consumed the start
-  of, so `Pro` could be changed inside the correct `Editor Pro`. So `Node`,
-  `NodeJS` and `node js` → `Node.js` leave the `Node.js` already in the
+  searches every row's replacement as correct text: for a Match case `no` row as an implicit
+  spelling in the ignore-case queries (so a case variant such as `node.js` is matched whole and
+  proposed as `Node.js` instead of being searched for `node`), for a Match case `yes` row as an
+  exact entry among its spellings. The implicit spellings are in queries of their own, apart from
+  every spelling of an ignore-case row, because a spelling that is dropped for overlapping an earlier
+  match still consumes text in its own query: with `Google Docs` → `GDocs` (match case), `docs
+  editor` → `DE` and `pro` → `Editor Pro`, the `docs editor` of `Open Google Docs editor pro.`
+  is dropped inside `Google Docs` and would take the `editor` that the implicit `Editor Pro` begins
+  with, so `pro` alone would be proposed beside it (`Open GDocs editor Editor Pro.`); with the
+  implicit spelling in a query of its own it matches `editor pro`, which covers `pro`, and the
+  result is `Open GDocs Editor Pro.`. A spelling that is its row's replacement up to case
+  (`Marknode` for `MarkNode`) stands for the implicit spelling of its row and is in the same kind of
+  query, but apart from the implicit spellings, as a dropped match of one of them consumes text too.
+  So a small dictionary needs a query or two more than its spellings alone (the shipped three rows: three queries), and a large one about one per kibibyte of replacements.
+  So `Node`, `NodeJS` and `node js` → `Node.js` leave the `Node.js` already in the
   document alone, and once the changes are accepted a run again proposes nothing unless a limit
   below applies (a spelling that can match inside another row's correct text and consume what
   follows, a spelling of another query inside correct text that is not shown to the search, a
   search that stopped early); Find next term does not search replacements, because a
   replacement is not a spelling. A spelling that two rows share (the same text, or in the
   ignore-case class text that differs only by case) belongs to the first row of its case class in
-  every search; at one range an ignore-case row wins over a match-case one, whichever row comes
-  first, for the implicit spelling of its replacement as for its spellings (`Docs` → `documents` with Match case `yes`
-  and `foo` → `Docs`, on `Docs`: the replacement of the ignore-case row wins, so `Docs` stays). The
+  every search; the replacement of a Match case `no` row is entered as correct text even when a spelling of
+  another row has the same text (the spelling wins the match at that range). At one range an
+  ignore-case row wins over a match-case one, whichever row comes first, for the implicit spelling
+  of its replacement as for its spellings (`Docs` → `documents` with Match case `yes` and `foo` →
+  `Docs`, on `Docs`: the replacement of the ignore-case row wins, so `Docs` stays), unless its match
+  is only the replacement up to case. The
   replacement of the second of two ignore-case rows whose replacements differ only by case (`Bar`,
   `BAR`) belongs to the first row too: `BAR` is left alone, being correct up to case, and each row's
   own spellings give each its replacement, so one run is enough.
@@ -293,8 +307,14 @@ a dictionary after the user has reviewed each change, and selects the next term.
   `Google Docs` → `GDocs` (ignore case), `Docs Editor` → `DE` and `EdPro` → `Editor Pro` (match
   case) and `pro` → `PRO` (ignore case) on `Open Google Docs Editor Pro.`, the correct `Editor Pro`
   is hidden by the dropped `Docs Editor` (both are in the match-case query), and the `Pro` inside it
-  becomes `PRO`. (An ignore-case row's replacement has an exact entry in the match-case queries too, which a
-  dropped spelling of the ignore-case queries cannot hide; one of the match-case queries can.)
+  becomes `PRO`. The correct text of an ignore-case row is out of reach of every dropped spelling,
+  but not of a dropped match of the replacements' own queries: where two correct texts overlap
+  (`Google Docs` and `Docs Editor` as replacements of two rows, in different queries, followed by
+  `Editor Pro` as a third), the one that is dropped can consume the start of the next. The same
+  holds where a replacement and a spelling of another row overlap by their words: with `the
+  google` → `The Google` and `docs` → `Google Docs` on `see the Google Docs`, `the Google` is
+  the earlier match, so the `Google Docs` that starts inside it is dropped and `docs` becomes
+  `Google Docs` beside it (`see The Google Google Docs`).
 - **Small searches first, larger ones only where needed.** Returning a match costs time: in the
   script host each match carried from `find` to the script costs about 0.3 to 0.5 ms (more with
   more capture groups per query), and a run may use 5 s of script time, with the time waiting for
@@ -361,7 +381,9 @@ a dictionary after the user has reviewed each change, and selects the next term.
   that is still truncated, so it is the first changes in document order, and the review carries
   the note. When no change is left but a query is still truncated Replace terms says so instead
   of "No terms to replace": run it on a smaller section. That happens when a replacement is too
-  long for the variant form or can be entered from inside, and when shielded matches fill the
+  long for the variant form or can be entered from inside, when more than 1,000 case variants of
+  a replacement that are correct up to case (`go` for `Golang` → `Go`; they are matched and dropped,
+  and the list says "The first 1000 matches need no change") fill the window of their query, and when shielded matches fill the
   window: the second pass still finds the `Docs` inside every left-out `Google Docs` (they are
   dropped only afterwards), so 1,000 of them leave no room for the `Docs` that is not. When the
   budget of calls or time had no room for the second pass, the toast and the note say that
