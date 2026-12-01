@@ -69,7 +69,28 @@ Exercises: `scripts/replace.js`, `scripts/find-next.js`, `data/terms.md`.
    Expected: `find` never errors; Replace terms offers MarkNode/GitHub/email (code fence and `E-MAIL` untouched), one `replaceText`;
    a target limits to its section; Find next term moves, wraps, and toasts "No terms found"; a table-less dictionary throws
    "The dictionary data/terms.md has no table with Find and Replace with columns"; 1200 matches review 1000 with the note;
-   400 spellings take 6 `find` calls; 1,500 wrong spellings take two runs (1,000 then 500) and a third finds nothing; `Google Docs` correct text keeps `Docs` from being proposed inside it, also when the second pass runs.
+   400 spellings take under 20 `find` calls; 1,500 wrong spellings take two runs (1,000 then 500) and a third finds nothing; `Google Docs` correct text keeps `Docs` from being proposed inside it, also when the second pass runs.
+
+### 4b. Timing of large documents in the real script host
+
+Proves: no large document ends in `limit-time` (a run may use 5 s of script time, the time waiting for `find` counted), and the
+searches grow as the README says. Surface: backend (real `marknode-script-host`, real `doc_ops_core` `find`).
+Exercises: `scripts/replace.js`, `scripts/find-next.js`, `src/terms.ts` (`searchAdaptively`).
+
+1. As in scenario 4, with the bridge also built `--release` (the app's `find` is a release build; the debug bridge adds about 0.1 s per search at 10,000 lines).
+2. Dictionary of 200 rows, 400 spellings (`Visual Studio Code V12` with the spellings `visual studio code v12` and `VisualStudioCodeV12`, ignore case), the shape of the shipped one.
+   Document of N lines, each `<Name> and <name lowercase> and <Name>` (two of three matches are already correct), N = 600, 1000, 1200, 1500, 2000, 3000, 10000.
+   Drive `replace.js` through `Host` as in scenario 4, `ui.review` accepting every item, and record per run: `find` calls, matches returned, `find` seconds, wall seconds.
+3. Expected (release bridge, Apple silicon, an otherwise idle machine): every run ends `Done` with no error; 600 items at N = 600 (one per line), 1000 items from N = 1000 up, in
+   document order, with the note "Showing the first 1000; run again for the rest" from N = 1200; 21 `find` calls (11 with `limit: 48`, then 10 with the limit each needs);
+   2,300 to 5,000 matches returned; wall time about 2.0 s (600 lines), 2.6 s (1,000), 2.8 s (1,200), 3.0 s (1,500), 3.2 s (2,000 and 3,000), 3.4 s (10,000).
+   Before the growing searches the same documents ran into `limit-time` from 2,000 lines up (the first search alone returned up to 17 x 1000 matches).
+   With the debug bridge (as in scenario 4) the run takes 2.3 s (600 lines) to 4.1 s (3,000 lines) and the 21 `find` calls cost 0.4 to 1.0 s of it. At 10,000 lines each debug `find`
+   takes about 0.12 s, the run stops starting searches at 3 s, reviews the first changes known (about 200) with the note "the search stopped early to stay within the time a command may take",
+   and still ends `Done`: no `limit-time`.
+4. The same with every line `<name lowercase> and <name lowercase> and <Name without spaces>` (all wrong): 22 `find` calls, about 2,300 matches returned, 2.1 to 2.3 s at 1,000 to 10,000 lines.
+5. `find-next.js` with the selection at no selection / the middle line / the last line: 11 calls and 0.4 to 0.5 s from the start; 21 calls and about 1.1 to 1.3 s when the selection is past
+   what the first 1000 matches reach (the command wraps to the first match, as it did when every query was searched for 1000 matches); never an error.
 
 ### 5. In the app (manual; not run unattended)
 

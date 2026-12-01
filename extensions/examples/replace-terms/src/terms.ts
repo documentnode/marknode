@@ -50,6 +50,44 @@ export const REPLACE_CALLS_BESIDES_SEARCHES = 2;
 export const FIND_NEXT_CALLS_BESIDES_SEARCHES = 1;
 /** How much of the line `doc.find` returns before and after a match, in UTF-16 code units. */
 export const MATCH_CONTEXT_UNITS = 40;
+/**
+ * A run may use 5 s of script time, and the time spent waiting for `doc.find` counts. Measured in the real script host
+ * (wasmtime with QuickJS, the app's `doc.find` over a 3000-line document, 11 queries of about 25 capture groups): a
+ * search costs about 0.02 s with 48 matches and about 0.35 s with 1000, so about 0.33 ms for each match it returns,
+ * almost all of it carrying the match from the host to the script; merging 4500 matches takes about 0.2 s, building the
+ * queries of the shipped-shape 400-spelling dictionary about 0.4 s, and the review's items and the write about 0.3 s.
+ * No further search is started once this many milliseconds have passed since the run's first search began: the largest
+ * search (1000 matches) started just before this limit still ends before 3.5 s, and what follows stays under 1 s. It
+ * applies to a search that grows a truncated query (`searchAdaptively`) and to the second pass. Past it the matches
+ * already seen are used, as far as they are known to be the first ones.
+ */
+export const NEW_SEARCH_START_DEADLINE_MS = 3000;
+/**
+ * The `limit` of every query in a first search. Returning a match costs time (see `NEW_SEARCH_START_DEADLINE_MS`), and
+ * dense queries are the usual case of a large document: the 17 queries of the old first search (the spellings and the
+ * replacements as correct text) at the limit of 1000 returned up to 17000 matches, about 5.5 s, over the whole run's
+ * budget. 11 queries at 48 return at most 528 matches (0.2 s), enough changes to extrapolate how far the document
+ * must be read; a larger first limit only returns more of what a second search returns again. Measured at 3000 lines
+ * with the margin below: 32 took three rounds (3.9 s), 48 two (3.1 s), 64 two (3.2 s).
+ */
+export const FIRST_SEARCH_LIMIT = 48;
+/** A truncated query's `limit` grows by at least this many matches when it is searched again, so every round makes progress. */
+export const SEARCH_LIMIT_MIN_STEP = 16;
+/**
+ * How much further than the extrapolated line a round searches. A search again returns every match from the start of
+ * the document, so a round that stops just short costs another full round of calls and matches, and the matches of a
+ * query are not spread evenly (the first 48 of a query are a poor sample of its density). Measured with the first limit
+ * of 48 at 3000 lines of 3 matches each (2 of them correct text): 1.1 and 1.25 took three rounds (5300 and 5700
+ * matches, 3.3 and 3.5 s), 1.5 took two (5000 matches, 3.1 s) and 2.0 took two with more matches (6200, 3.6 s).
+ */
+export const SEARCH_TARGET_MARGIN = 1.5;
+/**
+ * The number of times the queries may all be searched again that a run keeps calls for: the first search uses a small
+ * `limit` only when the budget has room for this many more rounds of all queries, otherwise every query starts at
+ * `MAX_MATCHES`, as a run that cannot grow its searches must. A dictionary of up to 66 queries (about 1100 spellings)
+ * is searched in small steps.
+ */
+export const RESERVED_SEARCH_ROUNDS = 2;
 
 const MISSING_TABLE_MESSAGE = 'The dictionary data/terms.md has no table with Find and Replace with columns';
 
@@ -99,6 +137,9 @@ export function escapeForRustRegex(text: string): string {
 }
 
 function utf8Length(text: string): number {
+  if (/^[\x00-\x7f]*$/.test(text)) {
+    return text.length;
+  }
   let bytes = 0;
   for (const character of text) {
     const codePoint = character.codePointAt(0) as number;
@@ -147,24 +188,84 @@ function packEntries(entries: readonly QueryEntry[], caseSensitive: boolean): Te
 }
 
 /**
+ * The entries of one case class, in dictionary order. A spelling that an earlier row already has is dropped, so the
+ * first row wins everywhere (two queries would otherwise let a different row win in each pass): the same spelling
+ * again, and, in the ignore-case class, a spelling that differs only by case from one of another row (one of the
+ * same row stays: the row wins either way). With `shieldReplacements` (Replace terms), each row's replacement is
+ * added last to the match-case class as an entry of its own, so correct text such as `Node.js` shields a spelling
+ * starting inside it (`Node`) the way a spelling of its own would; one over the query limit is left out, and so is one
+ * of a term in `termsWithoutReplacementEntry` (see `findTermsMatchingOwnReplacement`).
+ */
+function buildEntriesOfCaseClass(terms: readonly Term[], caseSensitive: boolean, shieldReplacements: boolean, termsWithoutReplacementEntry: ReadonlySet<Term>): QueryEntry[] {
+  const entries: QueryEntry[] = [];
+  const firstTermByKey = new Map<string, Term>();
+  const spellingsSeen = new Set<string>();
+  const addEntry = (term: Term, spelling: string): void => {
+    const key = caseSensitive ? spelling : spelling.toLowerCase();
+    const firstTerm = firstTermByKey.get(key);
+    if ((firstTerm !== undefined && firstTerm !== term) || spellingsSeen.has(spelling)) {
+      return;
+    }
+    firstTermByKey.set(key, term);
+    spellingsSeen.add(spelling);
+    entries.push(buildPlainEntry(term, spelling));
+  };
+  for (const term of terms) {
+    if (term.matchCase === caseSensitive) {
+      term.spellings.forEach((spelling) => addEntry(term, spelling));
+    }
+  }
+  for (const entry of entries) {
+    if (entry.plainBytes > MAX_QUERY_BYTES) {
+      throw new Error(`The spelling "${describeSpelling(entry.spelling)}" in data/terms.md is too long: its search pattern is ${entry.plainBytes} bytes (each punctuation character gains a backslash), over the ${MAX_QUERY_BYTES} byte limit`);
+    }
+  }
+  if (caseSensitive && shieldReplacements) {
+    for (const term of terms) {
+      if (!termsWithoutReplacementEntry.has(term) && utf8Length(`(${escapeForRustRegex(term.replacement)})`) <= MAX_QUERY_BYTES) {
+        addEntry(term, term.replacement);
+      }
+    }
+  }
+  return entries;
+}
+
+/**
+ * The terms whose replacement needs no entry of its own in the first pass: a spelling of the term in the ignore-case class
+ * already matches the replacement text exactly (`Marknode` without case matches `MarkNode`), so that match shields it
+ * (overlaps are resolved before correct text is dropped), and an entry for it would only return every occurrence of
+ * the correct text a second time. Not when a spelling can start inside the replacement and end beyond it
+ * (`createStartsInsideAndEndsBeyondCheck`, over every spelling and replacement entry): there the replacement entry,
+ * in the same query as that spelling, makes the search skip over the correct text, and without it the spelling
+ * would match inside it and consume what follows.
+ */
+function findTermsMatchingOwnReplacement(ignoreCaseEntries: readonly QueryEntry[], matchCaseEntries: readonly QueryEntry[]): Set<Term> {
+  const startsInsideAndEndsBeyond = createStartsInsideAndEndsBeyondCheck([
+    ...ignoreCaseEntries.map(({ spelling }) => ({ spelling, caseSensitive: false })),
+    ...matchCaseEntries.map(({ spelling }) => ({ spelling, caseSensitive: true })),
+  ]);
+  return new Set(ignoreCaseEntries
+    .filter(({ spelling, term }) => isEqualUpToCase(spelling, term.replacement) && !startsInsideAndEndsBeyond(term.replacement))
+    .map(({ term }) => term));
+}
+
+/**
  * The first pass: every spelling, plain, combined into as few queries as the 1 KiB limit allows (see `packEntries`),
  * per case class. A dictionary costs about one call per kibibyte of spellings. Throws when the queries plus
  * `callsBesidesSearches` (the other operation calls the command makes) exceed `MAX_OPERATION_CALLS`, or when one
  * spelling alone is over the query limit.
  */
-export function buildQueries(terms: readonly Term[], callsBesidesSearches: number): TermQuery[] {
-  const queries: TermQuery[] = [];
-  for (const caseSensitive of [false, true]) {
-    const entries = terms
-      .filter((term) => term.matchCase === caseSensitive)
-      .flatMap((term) => term.spellings.map((spelling) => buildPlainEntry(term, spelling)));
-    for (const entry of entries) {
-      if (entry.plainBytes > MAX_QUERY_BYTES) {
-        throw new Error(`The spelling "${describeSpelling(entry.spelling)}" in data/terms.md is too long: its search pattern is ${entry.plainBytes} bytes (each punctuation character gains a backslash), over the ${MAX_QUERY_BYTES} byte limit`);
-      }
+function buildQueries(terms: readonly Term[], callsBesidesSearches: number, shieldReplacements: boolean): TermQuery[] {
+  const noTerms: ReadonlySet<Term> = new Set();
+  const ignoreCaseEntries = buildEntriesOfCaseClass(terms, false, shieldReplacements, noTerms);
+  let matchCaseEntries = buildEntriesOfCaseClass(terms, true, shieldReplacements, noTerms);
+  if (shieldReplacements) {
+    const termsMatchingOwnReplacement = findTermsMatchingOwnReplacement(ignoreCaseEntries, matchCaseEntries);
+    if (termsMatchingOwnReplacement.size > 0) {
+      matchCaseEntries = buildEntriesOfCaseClass(terms, true, shieldReplacements, termsMatchingOwnReplacement);
     }
-    queries.push(...packEntries(entries, caseSensitive));
   }
+  const queries = [...packEntries(ignoreCaseEntries, false), ...packEntries(matchCaseEntries, true)];
   const maxSearches = MAX_OPERATION_CALLS - callsBesidesSearches;
   if (queries.length > maxSearches) {
     throw new Error(`The dictionary data/terms.md needs ${queries.length} searches, but a run can make at most ${maxSearches} (${callsBesidesSearches === 1 ? 'one more operation is' : `${callsBesidesSearches} more operations are`} needed to show and apply the changes); remove some spellings`);
@@ -172,15 +273,45 @@ export function buildQueries(terms: readonly Term[], callsBesidesSearches: numbe
   return queries;
 }
 
+/** The queries of Replace terms: every spelling, and each replacement as correct text that shields (see `buildEntriesOfCaseClass`). */
+export function buildReplaceQueries(terms: readonly Term[]): TermQuery[] {
+  return buildQueries(terms, REPLACE_CALLS_BESIDES_SEARCHES, true);
+}
+
+/** The queries of Find next term: every spelling and nothing else, so it finds a replacement only where a spelling is. */
+export function buildFindNextQueries(terms: readonly Term[]): TermQuery[] {
+  return buildQueries(terms, FIND_NEXT_CALLS_BESIDES_SEARCHES, false);
+}
+
+const otherCaseVariantsByCharacter = new Map<string, string[]>();
+
 /**
  * The other-case characters of one character, each a single code point that genuinely case-folds to it (`ß` has none:
- * it uppercases to `SS`; `ı` has none: its uppercase `I` folds to `i`).
+ * it uppercases to `SS`; `ı` has none: its uppercase `I` folds to `i`). Remembered per character: a dictionary reuses
+ * a few dozen characters, and building the check is the slow part.
  */
 function otherCaseVariants(character: string): string[] {
+  const known = otherCaseVariantsByCharacter.get(character);
+  if (known !== undefined) {
+    return known;
+  }
   const variants = new Set([character.toLowerCase(), character.toUpperCase()]);
   variants.delete(character);
   const foldsToCharacter = new RegExp(`^${character.replace(/[\\^$.*+?()[\]{}|/]/g, '\\$&')}$`, 'iu');
-  return [...variants].filter((variant) => [...variant].length === 1 && foldsToCharacter.test(variant));
+  const genuine = [...variants].filter((variant) => [...variant].length === 1 && foldsToCharacter.test(variant));
+  otherCaseVariantsByCharacter.set(character, genuine);
+  return genuine;
+}
+
+/** True when `spelling` is `replacement` or differs only in characters `otherCaseVariants` knows as its other case. */
+function isEqualUpToCase(spelling: string, replacement: string): boolean {
+  if (spelling.length !== replacement.length) {
+    return false;
+  }
+  const spellingCharacters = [...spelling];
+  const replacementCharacters = [...replacement];
+  return spellingCharacters.length === replacementCharacters.length
+    && replacementCharacters.every((character, index) => spellingCharacters[index] === character || otherCaseVariants(character).includes(spellingCharacters[index]));
 }
 
 /**
@@ -190,70 +321,125 @@ function otherCaseVariants(character: string): string[] {
  * of another case at `i`, both in `(?-i:...)`, then the rest case-insensitively. The first position where a text
  * differs from the replacement picks the alternative, so every variant but the replacement is covered once. Only
  * non-capturing groups are used, so the spelling stays one capture group. Null when the replacement has no cased
- * character. Limit: characters whose Unicode case folding reaches beyond `toLowerCase`/`toUpperCase` (such as the
- * Kelvin sign for `k`, the long `ſ` for `s`, the final `ς` for `σ`) are not matched; the replacement itself never is.
+ * character. Its size is about `n × (L + 7) + 1` bytes for `n` cased letters and a replacement of `L` UTF-8 bytes once
+ * escaped (spaces, digits and escapes count in `L`): 28 is the limit for a replacement of ASCII letters only. Limit:
+ * characters whose Unicode case folding reaches beyond `toLowerCase`/`toUpperCase` (such as the Kelvin sign for `k`,
+ * the long `ſ` for `s`, the final `ς` for `σ`) are not matched; the replacement itself never is.
  */
 export function buildGroupExcludingReplacement(replacement: string): string | null {
   const characters = [...replacement];
+  const escapedCharacters = characters.map(escapeForRustRegex);
   const alternatives: string[] = [];
+  let exactPrefix = '';
   characters.forEach((character, index) => {
     const variants = otherCaseVariants(character);
-    if (variants.length === 0) {
-      return;
+    if (variants.length > 0) {
+      const differing = variants.length === 1 ? escapeForRustRegex(variants[0]) : `[${variants.map(escapeForRustRegex).join('')}]`;
+      alternatives.push(`(?-i:${exactPrefix}${differing})${escapedCharacters.slice(index + 1).join('')}`);
     }
-    const differing = variants.length === 1 ? escapeForRustRegex(variants[0]) : `[${variants.map(escapeForRustRegex).join('')}]`;
-    const exactPrefix = characters.slice(0, index).map(escapeForRustRegex).join('');
-    const rest = characters.slice(index + 1).map(escapeForRustRegex).join('');
-    alternatives.push(`(?-i:${exactPrefix}${differing})${rest}`);
+    exactPrefix += escapedCharacters[index];
   });
   return alternatives.length === 0 ? null : `(${alternatives.join('|')})`;
 }
 
-interface SecondPassQueries {
+/** One spelling of the first pass, with the case class of the query it is in. */
+interface SearchedSpelling {
+  spelling: string;
+  caseSensitive: boolean;
+}
+
+/**
+ * Whether a searched spelling can start at a word boundary strictly inside `text` and end beyond it, for the correct
+ * text `text` that the second pass keeps out of its queries. With the correct `Google Docs` left out, the spelling
+ * `Docs Editor` would match inside it and consume `Editor`, so `Editor Pro` after it is lost, and shielding of left-out
+ * text puts back `Google Docs` but not what that spelling consumed. The spelling must begin with the tail of `text`
+ * from that boundary (compared without case for an ignore-case spelling) and be longer than the tail. Covers `text`
+ * overlapping itself and overlapping another correct text. Remembered per text.
+ */
+function createStartsInsideAndEndsBeyondCheck(searchedSpellings: readonly SearchedSpelling[]): (text: string) => boolean {
+  // Indexed by the first code unit (of the lower-cased spelling when ignoring case): a dictionary has hundreds of spellings
+  // and the script host is slow at scanning all of them for every boundary of every replacement.
+  const spellingsByFirstUnit = new Map<string, Array<{ length: number; folded: string }>>();
+  for (const { spelling, caseSensitive } of searchedSpellings) {
+    const folded = caseSensitive ? spelling : spelling.toLowerCase();
+    const key = `${caseSensitive ? 's' : 'i'}${folded.charAt(0)}`;
+    const sameKey = spellingsByFirstUnit.get(key);
+    if (sameKey === undefined) {
+      spellingsByFirstUnit.set(key, [{ length: spelling.length, folded }]);
+    } else {
+      sameKey.push({ length: spelling.length, folded });
+    }
+  }
+  const startsWithTail = (key: string, prefix: string, tailLength: number): boolean => (spellingsByFirstUnit.get(key) ?? []).some(({ length, folded }) => length > tailLength && folded.startsWith(prefix));
+  const resultsByText = new Map<string, boolean>();
+  return (text) => {
+    const known = resultsByText.get(text);
+    if (known !== undefined) {
+      return known;
+    }
+    let found = false;
+    let offset = 0;
+    let previousIsWord = false;
+    for (const character of text) {
+      const isWord = isWordCharacter(character);
+      if (offset > 0 && isWord !== previousIsWord && !found) {
+        const tail = text.slice(offset);
+        const foldedTail = tail.toLowerCase();
+        found = startsWithTail(`s${tail.charAt(0)}`, tail, tail.length) || startsWithTail(`i${foldedTail.charAt(0)}`, foldedTail, tail.length);
+      }
+      previousIsWord = isWord;
+      offset += character.length;
+    }
+    resultsByText.set(text, found);
+    return found;
+  };
+}
+
+interface SecondPassGroup {
+  /** The rebuilt queries of one truncated query (none when every spelling in it is correct text). */
   queries: TermQuery[];
-  /** The replacement texts the second pass keeps out of its queries, each with its term. */
+  /** The replacement texts the rebuilt queries leave out, each with its term. */
   excludedTexts: Map<string, Term>;
 }
 
 /**
- * The second pass: the truncated first-pass queries rebuilt so already-correct text no longer fills the 1000-match
+ * The second pass of one truncated first-pass query: rebuilt so already-correct text no longer fills the 1000-match
  * window. Per spelling:
- * - match case and the spelling is the replacement: dropped;
- * - ignore case and the spelling is the replacement up to case: the group of every case variant of the replacement
- *   except the replacement (`buildGroupExcludingReplacement`), or dropped when the replacement has no cased
- *   character; when that group would not fit the 1 KiB limit (roughly 29 or more cased letters) the plain spelling
- *   stays, and the window can still fill with correct text;
+ * - correct text that a spelling can start inside and end beyond (`createStartsInsideAndEndsBeyondCheck`, over every
+ *   searched spelling): the plain spelling stays, as for the over-long form below;
+ * - in a match-case query and the spelling is the replacement: dropped;
+ * - in an ignore-case query and the spelling is the replacement up to case (`isEqualUpToCase`): the group of every
+ *   case variant of the replacement except the replacement (`buildGroupExcludingReplacement`), or dropped when the
+ *   replacement has no cased character; when that group would not fit the 1 KiB limit (see its size) the plain
+ *   spelling stays, and the window can still fill with correct text;
  * - otherwise plain.
- * Each rebuilt query is packed again, so one truncated query can become more than one.
+ * The rebuilt entries are packed again, so one truncated query can become more than one.
  */
-function buildSecondPassQueries(truncatedQueries: readonly TermQuery[]): SecondPassQueries {
-  const queries: TermQuery[] = [];
+function buildSecondPassGroup(truncatedQuery: TermQuery, startsInsideAndEndsBeyond: (text: string) => boolean): SecondPassGroup {
+  const { caseSensitive, entries } = truncatedQuery;
   const excludedTexts = new Map<string, Term>();
-  for (const { caseSensitive, entries } of truncatedQueries) {
-    const rebuilt: QueryEntry[] = [];
-    const excludingGroups = new Set<string>();
-    for (const entry of entries) {
-      const { term, spelling } = entry;
-      if (term.matchCase ? spelling === term.replacement : spelling.toLowerCase() === term.replacement.toLowerCase()) {
-        const excludingGroup = term.matchCase ? null : buildGroupExcludingReplacement(term.replacement);
-        if (excludingGroup === null) {
-          excludedTexts.set(term.replacement, term);
-          continue;
-        }
-        if (utf8Length(excludingGroup) <= MAX_QUERY_BYTES) {
-          excludedTexts.set(term.replacement, term);
-          if (!excludingGroups.has(excludingGroup)) {
-            excludingGroups.add(excludingGroup);
-            rebuilt.push({ ...entry, group: excludingGroup });
-          }
-          continue;
-        }
+  const rebuilt: QueryEntry[] = [];
+  const excludingGroups = new Set<string>();
+  for (const entry of entries) {
+    const { term, spelling } = entry;
+    if ((caseSensitive ? spelling === term.replacement : isEqualUpToCase(spelling, term.replacement)) && !startsInsideAndEndsBeyond(term.replacement)) {
+      const excludingGroup = caseSensitive ? null : buildGroupExcludingReplacement(term.replacement);
+      if (excludingGroup === null) {
+        excludedTexts.set(term.replacement, term);
+        continue;
       }
-      rebuilt.push(entry);
+      if (utf8Length(excludingGroup) <= MAX_QUERY_BYTES) {
+        excludedTexts.set(term.replacement, term);
+        if (!excludingGroups.has(excludingGroup)) {
+          excludingGroups.add(excludingGroup);
+          rebuilt.push({ ...entry, group: excludingGroup });
+        }
+        continue;
+      }
     }
-    queries.push(...packEntries(rebuilt, caseSensitive));
+    rebuilt.push(entry);
   }
-  return { queries, excludedTexts };
+  return { queries: packEntries(rebuilt, caseSensitive), excludedTexts };
 }
 
 export function comparePositions(a: TextPosition, b: TextPosition): number {
@@ -267,6 +453,12 @@ export interface CollectedMatches {
    * so later ones were not seen), or more than `MAX_MATCHES` remain after merging.
    */
   moreMayRemain: boolean;
+  /**
+   * True when a query came back truncated at a small `limit`, was due to be searched again with a larger one, and was
+   * not: the time (`NEW_SEARCH_START_DEADLINE_MS`) or the call budget was used up. `matches` are still the first ones
+   * in document order, but possibly fewer than `MAX_MATCHES`.
+   */
+  searchStoppedEarly: boolean;
 }
 
 /** A match with the line text `doc.find` returned around it. */
@@ -278,27 +470,35 @@ interface FoundMatch extends TermMatch {
 interface QueryRun {
   query: TermQuery;
   matches: FoundMatch[];
+  /** True when the query has more matches than `limit`: `matches` are its first `limit`. */
   truncated: boolean;
+  /** The `limit` the query was searched with. */
+  limit: number;
 }
 
-function runQuery(doc: Doc, query: TermQuery, node: NodeHandle | undefined): QueryRun {
-  const options = { regex: true, wholeWord: true, caseSensitive: query.caseSensitive, skip: 'code' as const, ...(node === undefined ? {} : { node }) };
+function runQuery(doc: Doc, query: TermQuery, node: NodeHandle | undefined, limit: number = MAX_MATCHES): QueryRun {
+  const options = { regex: true, wholeWord: true, caseSensitive: query.caseSensitive, skip: 'code' as const, limit, ...(node === undefined ? {} : { node }) };
   const result = doc.find(query.query, options);
   const matches: FoundMatch[] = [];
   for (const match of result.matches) {
     const groups = match.groups?.byIndex ?? [];
-    const groupIndex = groups.findIndex((text, index) => index > 0 && text !== '');
+    // A loop, not findIndex: the script host runs it for every group of every match returned.
+    let groupIndex = 0;
+    for (let index = 1; index < groups.length && groupIndex === 0; index++) {
+      groupIndex = groups[index] !== '' ? index : 0;
+    }
     const entry = query.entries[groupIndex - 1];
     if (groupIndex > 0 && entry !== undefined) {
       matches.push({ range: match.range, text: match.text, term: entry.term, before: match.before, after: match.after });
     }
   }
-  return { query, matches, truncated: result.truncated };
+  return { query, matches, truncated: result.truncated, limit };
 }
 
 /** Sorts into document order (at one start the longer match first) and drops every match overlapping an earlier kept one. */
 function resolveOverlaps(found: readonly FoundMatch[]): FoundMatch[] {
-  const sorted = [...found].sort((a, b) => comparePositions(a.range.start, b.range.start) || comparePositions(b.range.end, a.range.end));
+  // The comparator is written out without calls: the script host runs it for every comparison of thousands of matches.
+  const sorted = [...found].sort((a, b) => a.range.start.line - b.range.start.line || a.range.start.column - b.range.start.column || b.range.end.line - a.range.end.line || b.range.end.column - a.range.end.column);
   const kept: FoundMatch[] = [];
   for (const match of sorted) {
     const previous = kept[kept.length - 1];
@@ -310,7 +510,15 @@ function resolveOverlaps(found: readonly FoundMatch[]): FoundMatch[] {
 }
 
 function isWordCharacter(character: string | undefined): boolean {
-  return character !== undefined && /[\p{Alphabetic}\p{M}\p{Nd}\p{Pc}]/u.test(character);
+  if (character === undefined) {
+    return false;
+  }
+  // ASCII without a regex (the script host is slow at one per character): letters, digits and `_`, as the Unicode classes below.
+  const code = character.charCodeAt(0);
+  if (code < 128) {
+    return (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 95;
+  }
+  return /[\p{Alphabetic}\p{M}\p{Nd}\p{Pc}]/u.test(character);
 }
 
 function characterBefore(text: string, index: number): string | undefined {
@@ -325,6 +533,12 @@ function characterAt(text: string, index: number): string | undefined {
   return index < text.length ? String.fromCodePoint(text.codePointAt(index) as number) : undefined;
 }
 
+/** A replacement text that the second pass left out of the rebuilt query of `sourceRun`. */
+interface ExcludedText {
+  term: Term;
+  sourceRun: QueryRun;
+}
+
 /**
  * The second pass keeps correct text out of its queries, but that text used to shield a shorter spelling inside it
  * (`Docs` inside the correct `Google Docs`). This puts it back as virtual matches: for every match, each whole-word
@@ -332,10 +546,23 @@ function characterAt(text: string, index: number): string | undefined {
  * each side) becomes a match of its own, so `resolveOverlaps` treats it as the first pass did, and the equal-to-
  * replacement filter drops it afterwards. Limit: an excluded text is seen only when it lies within that context
  * (`doc.find` gives 40 units each side of a match); where the context ends exactly at an occurrence, the word
- * boundary beyond it is assumed.
+ * boundary beyond it is assumed. An occurrence is looked for only at the positions of the context that overlap the
+ * match, through the first character of each excluded text. The virtual matches are returned by the first-pass run
+ * whose query held the text, so the merge can put them where that query's own matches were.
  */
-function addShieldingMatches(matches: readonly FoundMatch[], excludedTexts: ReadonlyMap<string, Term>): FoundMatch[] {
-  const shields = new Map<string, FoundMatch>();
+function findShieldingMatches(matches: readonly FoundMatch[], excludedTexts: ReadonlyMap<string, ExcludedText>): Map<QueryRun, FoundMatch[]> {
+  const shieldsBySourceRun = new Map<QueryRun, FoundMatch[]>();
+  if (excludedTexts.size === 0) {
+    return shieldsBySourceRun;
+  }
+  const textsByFirstUnit = new Map<number, Array<{ text: string; excluded: ExcludedText }>>();
+  let longestTextLength = 0;
+  for (const [text, excluded] of excludedTexts) {
+    const firstUnit = text.charCodeAt(0);
+    textsByFirstUnit.set(firstUnit, [...(textsByFirstUnit.get(firstUnit) ?? []), { text, excluded }]);
+    longestTextLength = Math.max(longestTextLength, text.length);
+  }
+  const shieldKeys = new Set<string>();
   for (const match of matches) {
     if (match.range.start.line !== match.range.end.line) {
       continue;
@@ -345,24 +572,28 @@ function addShieldingMatches(matches: readonly FoundMatch[], excludedTexts: Read
     const matchEnd = matchStart + match.text.length;
     const lineStartKnown = match.before.length < MATCH_CONTEXT_UNITS;
     const lineEndKnown = match.after.length < MATCH_CONTEXT_UNITS;
-    for (const [text, term] of excludedTexts) {
-      for (let index = lineText.indexOf(text); index >= 0; index = lineText.indexOf(text, index + 1)) {
+    for (let index = Math.max(0, matchStart - longestTextLength + 1); index < matchEnd; index++) {
+      for (const { text, excluded } of textsByFirstUnit.get(lineText.charCodeAt(index)) ?? []) {
         const end = index + text.length;
-        if (index >= matchEnd || end <= matchStart) {
+        if (end <= matchStart || !lineText.startsWith(text, index)) {
           continue;
         }
         const startIsBoundary = (index === 0 && !lineStartKnown) || isWordCharacter(characterBefore(lineText, index)) !== isWordCharacter(characterAt(text, 0));
         const endIsBoundary = (end === lineText.length && !lineEndKnown) || isWordCharacter(characterAt(lineText, end)) !== isWordCharacter(characterBefore(text, text.length));
-        if (startIsBoundary && endIsBoundary) {
-          const column = match.range.start.column - matchStart + index;
-          const line = match.range.start.line;
+        const column = match.range.start.column - matchStart + index;
+        const line = match.range.start.line;
+        const shieldKey = `${line}:${column}:${text}`;
+        if (startIsBoundary && endIsBoundary && !shieldKeys.has(shieldKey)) {
+          shieldKeys.add(shieldKey);
           const range = { version: match.range.version, start: { line, column }, end: { line, column: column + text.length } };
-          shields.set(`${line}:${column}:${text}`, { range, text, term, before: '', after: '' });
+          const shields = shieldsBySourceRun.get(excluded.sourceRun) ?? [];
+          shields.push({ range, text, term: excluded.term, before: '', after: '' });
+          shieldsBySourceRun.set(excluded.sourceRun, shields);
         }
       }
     }
   }
-  return [...matches, ...shields.values()];
+  return shieldsBySourceRun;
 }
 
 /**
@@ -380,56 +611,202 @@ function findTruncationCutoff(runs: readonly QueryRun[]): TextPosition | null {
   return cutoff;
 }
 
+/** The matches of `runs` that are known to be the first ones in document order, and whether a run was cut off. */
+interface ValidPrefix {
+  /** Overlaps resolved, in document order, cut at the truncation cutoff; not limited to `MAX_MATCHES`. */
+  matches: FoundMatch[];
+  isCut: boolean;
+}
+
 /**
- * Resolves overlaps (so correct text shields a shorter spelling inside it), optionally drops the matches equal to
- * their replacement, cuts at the truncation cutoff so the list is the first matches in document order, and keeps at
- * most `MAX_MATCHES`.
+ * The valid prefix of `found`: the matches starting at or before the truncation cutoff of `runs`, overlaps resolved. Only
+ * a match that starts earlier (or, at one start, is longer) can drop a match, and none of those starts after the cutoff,
+ * so cutting first gives the same list as cutting last, and sorts only what is kept. `dropped` removes a match after
+ * the overlaps are resolved.
  */
-function finishMatches(found: readonly FoundMatch[], runs: readonly QueryRun[], dropUnchanged: boolean): CollectedMatches {
-  let kept = resolveOverlaps(found);
-  if (dropUnchanged) {
-    kept = kept.filter((match) => match.text !== match.term.replacement);
-  }
+function listValidPrefix(found: readonly FoundMatch[], runs: readonly QueryRun[], dropped?: (match: FoundMatch) => boolean): ValidPrefix {
   const cutoff = findTruncationCutoff(runs);
-  if (cutoff !== null) {
-    kept = kept.filter((match) => comparePositions(match.range.start, cutoff) <= 0);
-  }
+  const resolved = resolveOverlaps(cutoff === null ? found : found.filter((match) => match.range.start.line < cutoff.line || (match.range.start.line === cutoff.line && match.range.start.column <= cutoff.column)));
+  return { matches: dropped === undefined ? resolved : resolved.filter((match) => !dropped(match)), isCut: cutoff !== null };
+}
+
+/** The valid prefix of the matches of `runs` as `findTermMatches` lists them: every match, overlaps resolved. */
+function listValidMatches(found: readonly FoundMatch[], runs: readonly QueryRun[]): ValidPrefix {
+  return listValidPrefix(found, runs);
+}
+
+/** The valid prefix of the matches of `runs` that Replace terms proposes: overlaps resolved first (so correct text shields), then those equal to their replacement dropped. */
+function listValidChanges(found: readonly FoundMatch[], runs: readonly QueryRun[]): ValidPrefix {
+  return listValidPrefix(found, runs, (match) => match.text === match.term.replacement);
+}
+
+function toCollectedMatches({ matches, isCut }: ValidPrefix, searchStoppedEarly: boolean): CollectedMatches {
   return {
-    matches: kept.slice(0, MAX_MATCHES).map(({ range, text, term }) => ({ range, text, term })),
-    moreMayRemain: cutoff !== null || kept.length > MAX_MATCHES,
+    matches: matches.slice(0, MAX_MATCHES).map(({ range, text, term }) => ({ range, text, term })),
+    moreMayRemain: isCut || matches.length > MAX_MATCHES,
+    searchStoppedEarly,
   };
 }
 
 /**
- * The first pass for Find next term: the matches of all queries in document order, text already equal to its
- * replacement included, at most `MAX_MATCHES` (the first ones in document order). A match overlapping an earlier kept
- * one is dropped (at one start the longer match comes first). `node` limits the search to that node's section.
+ * How much longer the valid prefix of a search must grow before the search may stop: at most 1 when the matches known
+ * to be the first ones are enough, else the factor of their count (or of the lines they cover) still missing.
  */
-export function findTermMatches(doc: Doc, queries: readonly TermQuery[], node?: NodeHandle): CollectedMatches {
-  const runs = queries.map((query) => runQuery(doc, query, node));
-  return finishMatches(runs.flatMap((run) => run.matches), runs, false);
+type GrowthShortfall = (valid: readonly FoundMatch[]) => number;
+
+/** The first-search `limit` of `queryCount` queries: `FIRST_SEARCH_LIMIT`, or `MAX_MATCHES` when the budget cannot grow them. */
+function chooseFirstSearchLimit(queryCount: number, callsBesidesSearches: number): number {
+  const spareCalls = MAX_OPERATION_CALLS - callsBesidesSearches - queryCount;
+  return spareCalls >= RESERVED_SEARCH_ROUNDS * queryCount ? FIRST_SEARCH_LIMIT : MAX_MATCHES;
+}
+
+interface AdaptiveSearch {
+  /** One run per query, in the order of `queries`. */
+  runs: QueryRun[];
+  /** The matches of `runs` known to be the first ones. */
+  valid: ValidPrefix;
+  /** True when they were enough (`GrowthShortfall` at most 1). */
+  enough: boolean;
+  /** True when a query still truncated below `MAX_MATCHES` was not searched again for lack of time or calls. */
+  stoppedEarly: boolean;
+  callsMade: number;
+}
+
+/**
+ * The `limit` for searching `run` again so that it reaches `targetLine`, estimated from the matches it returned per
+ * line so far: at least `SEARCH_LIMIT_MIN_STEP` more than its limit, at most `MAX_MATCHES`.
+ */
+function growLimit(run: QueryRun, targetLine: number): number {
+  const lastLine = run.matches[run.matches.length - 1].range.start.line;
+  const estimated = Math.ceil(run.matches.length * (targetLine + 1) / (lastLine + 1));
+  return Math.min(MAX_MATCHES, Math.max(estimated, run.limit + SEARCH_LIMIT_MIN_STEP));
+}
+
+/**
+ * Searches every query with a small `limit` and searches again only the queries that came back truncated, until the
+ * matches known to be the first in document order (`listValid`: cut where a query is still truncated) are enough
+ * (`shortfallOf`), or no truncated query can grow any more (all are at `MAX_MATCHES`, or the time or call budget is
+ * used up). A query that is not truncated is final. Each round extrapolates how far into the document the valid prefix
+ * must reach from the matches it holds (`shortfallOf`, times `SEARCH_TARGET_MARGIN`), and searches again, with a limit
+ * estimated from its own matches per line (`growLimit`), only a truncated query that ends before that line: the
+ * queries nearest the cutoff, which hold the valid prefix back, go first. Every search counts as a call, and
+ * `callsBesidesSearches` calls stay free for the rest of the command.
+ */
+function searchAdaptively(doc: Doc, queries: readonly TermQuery[], node: NodeHandle | undefined, startedAtMs: number, callsBesidesSearches: number, listValid: (runs: readonly QueryRun[]) => ValidPrefix, shortfallOf: GrowthShortfall): AdaptiveSearch {
+  const firstLimit = chooseFirstSearchLimit(queries.length, callsBesidesSearches);
+  const runs = queries.map((query) => runQuery(doc, query, node, firstLimit));
+  let callsMade = queries.length;
+  for (;;) {
+    const valid = listValid(runs);
+    const shortfall = shortfallOf(valid.matches);
+    if (shortfall <= 1) {
+      return { runs, valid, enough: true, stoppedEarly: false, callsMade };
+    }
+    const cutoff = findTruncationCutoff(runs);
+    const truncated = runs.filter((run) => run.truncated && run.matches.length > 0);
+    // A query already at `MAX_MATCHES` cannot grow: the valid prefix never passes its last match, whatever the others do.
+    const reachableLine = Math.min(...truncated.filter((run) => run.limit >= MAX_MATCHES).map((run) => run.matches[run.matches.length - 1].range.start.line));
+    const targetLine = cutoff === null ? 0 : Math.min(reachableLine, Math.max(cutoff.line + 1, Math.ceil((cutoff.line + 1) * shortfall * SEARCH_TARGET_MARGIN)));
+    const growable = truncated
+      .filter((run) => run.limit < MAX_MATCHES && run.matches[run.matches.length - 1].range.start.line < targetLine)
+      .sort((a, b) => comparePositions(a.matches[a.matches.length - 1].range.start, b.matches[b.matches.length - 1].range.start));
+    if (growable.length === 0) {
+      return { runs, valid, enough: false, stoppedEarly: false, callsMade };
+    }
+    for (const run of growable) {
+      if (Date.now() - startedAtMs >= NEW_SEARCH_START_DEADLINE_MS || callsMade + 1 + callsBesidesSearches > MAX_OPERATION_CALLS) {
+        return { runs, valid: listValid(runs), enough: false, stoppedEarly: true, callsMade };
+      }
+      runs[runs.indexOf(run)] = runQuery(doc, run.query, node, growLimit(run, targetLine));
+      callsMade += 1;
+    }
+  }
+}
+
+/**
+ * The first pass for Find next term: the matches of all queries in document order, text already equal to its
+ * replacement included, at most `MAX_MATCHES` (the first ones in document order). A match overlapping one that
+ * starts earlier (or, at one start, a longer one) is dropped. `node` limits the search to that node's section. The
+ * queries are searched with growing limits until the first matches include one at or after `selectionEnd` (the one
+ * the command selects), or `MAX_MATCHES` are known: the list is the same as if every query had been
+ * searched with a limit of `MAX_MATCHES`, up to the match a command takes from it.
+ */
+export function findTermMatches(doc: Doc, queries: readonly TermQuery[], selectionEnd: TextPosition, node?: NodeHandle): CollectedMatches {
+  const listValid = (runs: readonly QueryRun[]): ValidPrefix => listValidMatches(runs.flatMap((run) => run.matches), runs);
+  const shortfallOf: GrowthShortfall = (valid) => {
+    const seen = valid.slice(0, MAX_MATCHES);
+    const last = seen[seen.length - 1];
+    if (valid.length >= MAX_MATCHES || (last !== undefined && comparePositions(last.range.start, selectionEnd) >= 0)) {
+      return 1;
+    }
+    const countShortfall = MAX_MATCHES / Math.max(1, seen.length);
+    return last === undefined ? countShortfall : Math.min(countShortfall, (selectionEnd.line + 1) / (last.range.start.line + 1));
+  };
+  const { valid, stoppedEarly } = searchAdaptively(doc, queries, node, Date.now(), FIND_NEXT_CALLS_BESIDES_SEARCHES, listValid, shortfallOf);
+  return toCollectedMatches(valid, stoppedEarly);
 }
 
 /**
  * The changes for Replace terms: the first `MAX_MATCHES` matches in document order whose text differs from the
  * replacement. The first pass is `findTermMatches` with the equal matches dropped after overlaps are resolved, so
- * correct text shields a shorter spelling inside it. When a query came back truncated, correct text may have
- * filled its 1000-match window, so those queries are searched again with correct text left out (see
- * `buildSecondPassQueries`), if the run's call budget still has room for the extra calls, the review and the write.
+ * correct text shields a shorter spelling inside it. The queries are searched with growing limits (see
+ * `searchAdaptively`) until `MAX_MATCHES` changes are known to be the first ones: the same changes as with
+ * a limit of `MAX_MATCHES` for every query, for a fraction of the matches carried. When a query came back truncated
+ * at `MAX_MATCHES`, correct text may have filled its 1000-match window, so it is searched again with correct text left
+ * out (see `buildSecondPassGroup`), the earliest-truncated first, while the run's call budget has room for the extra
+ * calls, the review and the write and no more than `NEW_SEARCH_START_DEADLINE_MS` have passed. A query not searched
+ * again keeps its first-pass matches, and the list is cut where a query is still truncated. The matches are merged in
+ * the order of the first-pass queries, a searched-again query standing in for its first-pass run together with the
+ * correct text it left out (the shielding matches), so a tie between two rows at one range goes the same way as in
+ * the first pass.
  */
 export function collectChanges(doc: Doc, queries: readonly TermQuery[], node?: NodeHandle): CollectedMatches {
-  const firstRuns = queries.map((query) => runQuery(doc, query, node));
-  const truncatedRuns = firstRuns.filter((run) => run.truncated);
-  const firstPass = finishMatches(firstRuns.flatMap((run) => run.matches), firstRuns, true);
-  if (truncatedRuns.length === 0) {
-    return firstPass;
+  const startedAtMs = Date.now();
+  const listValid = (runs: readonly QueryRun[]): ValidPrefix => listValidChanges(runs.flatMap((run) => run.matches), runs);
+  const firstSearch = searchAdaptively(doc, queries, node, startedAtMs, REPLACE_CALLS_BESIDES_SEARCHES, listValid, (valid) => (valid.length >= MAX_MATCHES ? 1 : MAX_MATCHES / Math.max(1, valid.length)));
+  const firstRuns = firstSearch.runs;
+  if (firstSearch.enough) {
+    return toCollectedMatches(firstSearch.valid, false);
   }
-  const { queries: secondQueries, excludedTexts } = buildSecondPassQueries(truncatedRuns.map((run) => run.query));
-  if (queries.length + secondQueries.length + REPLACE_CALLS_BESIDES_SEARCHES > MAX_OPERATION_CALLS) {
-    return firstPass;
+  const searchedSpellings = queries.flatMap(({ caseSensitive, entries }) => entries.map(({ spelling }) => ({ spelling, caseSensitive })));
+  const startsInsideAndEndsBeyond = createStartsInsideAndEndsBeyondCheck(searchedSpellings);
+  const earliestTruncatedFirst = firstRuns
+    .filter((run) => run.truncated && run.matches.length > 0)
+    .sort((a, b) => comparePositions(a.matches[a.matches.length - 1].range.start, b.matches[b.matches.length - 1].range.start));
+  const secondRunsByFirstRun = new Map<QueryRun, QueryRun[]>();
+  const excludedTexts = new Map<string, ExcludedText>();
+  let callsMade = firstSearch.callsMade;
+  for (const firstRun of earliestTruncatedFirst) {
+    if (Date.now() - startedAtMs >= NEW_SEARCH_START_DEADLINE_MS) {
+      break;
+    }
+    const group = buildSecondPassGroup(firstRun.query, startsInsideAndEndsBeyond);
+    if (callsMade + group.queries.length + REPLACE_CALLS_BESIDES_SEARCHES > MAX_OPERATION_CALLS) {
+      continue;
+    }
+    const secondRuns: QueryRun[] = [];
+    for (const query of group.queries) {
+      if (Date.now() - startedAtMs >= NEW_SEARCH_START_DEADLINE_MS) {
+        break;
+      }
+      secondRuns.push(runQuery(doc, query, node));
+      callsMade += 1;
+    }
+    if (secondRuns.length === group.queries.length) {
+      secondRunsByFirstRun.set(firstRun, secondRuns);
+      group.excludedTexts.forEach((term, text) => {
+        const known = excludedTexts.get(text);
+        if (known === undefined || firstRuns.indexOf(firstRun) < firstRuns.indexOf(known.sourceRun)) {
+          excludedTexts.set(text, { term, sourceRun: firstRun });
+        }
+      });
+    }
   }
-  const secondRuns = secondQueries.map((query) => runQuery(doc, query, node));
-  const settledRuns = firstRuns.filter((run) => !run.truncated);
-  const found = addShieldingMatches([...settledRuns, ...secondRuns].flatMap((run) => run.matches), excludedTexts);
-  return finishMatches(found, secondRuns, true);
+  const searchedRuns = firstRuns.flatMap((run) => secondRunsByFirstRun.get(run) ?? [run]);
+  const shieldsBySourceRun = findShieldingMatches(searchedRuns.flatMap((run) => run.matches), excludedTexts);
+  const found = firstRuns.flatMap((run) => {
+    const secondRuns = secondRunsByFirstRun.get(run);
+    return secondRuns === undefined ? run.matches : [...secondRuns.flatMap((secondRun) => secondRun.matches), ...(shieldsBySourceRun.get(run) ?? [])];
+  });
+  return toCollectedMatches(listValidChanges(found, searchedRuns), firstSearch.stoppedEarly);
 }

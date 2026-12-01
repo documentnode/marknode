@@ -99,13 +99,18 @@ function validateManifestTypes(manifest) {
   }
 }
 
-/** `validate_id` and `validate_publisher` of manifest.rs: `<publisher>.<name>`, and the reserved publishers. */
-function validatePublisher(id) {
+/** `validate_id` of manifest.rs: `<publisher>.<name>`, each part lowercase letters, digits and `-`. */
+function validateId(id) {
   const idParts = id.split('.');
   if (idParts.length !== 2 || !idParts.every((part) => ID_PART.test(part))) {
     throw new Error(`manifest.json: id \`${id}\` is invalid; expected \`<publisher>.<name>\` using lowercase letters, digits and \`-\``);
   }
-  if (RESERVED_PUBLISHERS.includes(idParts[0])) throw new Error(`manifest.json: id \`${id}\` uses the reserved publisher \`${idParts[0]}\``);
+}
+
+/** `validate_publisher` of manifest.rs, for the packages this packer writes: the reserved publishers are refused. */
+function validatePublisher(id) {
+  const publisher = id.split('.')[0];
+  if (RESERVED_PUBLISHERS.includes(publisher)) throw new Error(`manifest.json: id \`${id}\` uses the reserved publisher \`${publisher}\``);
 }
 
 /** `validate_products` of manifest.rs, with the products' names. */
@@ -178,6 +183,7 @@ function validateContributes(contributes, filePaths) {
  */
 export function validateManifest(manifest, filePaths) {
   validateManifestTypes(manifest);
+  validateId(manifest.id);
   validatePublisher(manifest.id);
   if (manifest.name.trim() === '') throw new Error('manifest.json: `name` must not be empty');
   validateProducts(manifest);
