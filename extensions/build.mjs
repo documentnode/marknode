@@ -11,6 +11,7 @@ import { build } from 'esbuild';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { writePackageFile } from './pack.mjs';
 
 const extensionsDir = dirname(fileURLToPath(import.meta.url));
 const examplesDir = join(extensionsDir, 'examples');
@@ -110,4 +111,13 @@ for (const { entryPath, outputPath, banner, minify = false, usesMarkdownIt = fal
     logLevel: 'warning',
   });
   console.log(`built ${relative(extensionsDir, outputPath)}`);
+}
+
+// Pack every examples/ package (a folder with a manifest.json) into `<id>.mnext` beside its
+// manifest, after bundling so the built scripts are in it. See pack.mjs.
+for (const example of readdirSync(examplesDir, { withFileTypes: true })) {
+  const exampleDir = join(examplesDir, example.name);
+  if (example.isDirectory() && existsSync(join(exampleDir, 'manifest.json'))) {
+    console.log(`packed ${relative(extensionsDir, writePackageFile(exampleDir))}`);
+  }
 }

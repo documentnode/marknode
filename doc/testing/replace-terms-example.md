@@ -1,0 +1,86 @@
+# Replace terms example package and `.mnext` packing
+
+Verifies taskhub#1354 (spec FR-18, design "Replace terms example (FR-18)" in docstr-app): the
+`example.replace-terms` package under `extensions/examples/replace-terms/` and the pack step of
+`extensions/build.mjs` that writes a canonical `<id>.mnext` beside every `examples/` package.
+
+## Scope and risk
+
+- Behaviour under test: **Replace terms** (review, then one `replaceText`), **Find next term**
+  (`ui.select`, one wrap), the dictionary `data/terms.md`, and the committed `.mnext` files.
+- Risk: a generated regex the real Rust `regex` engine rejects (JavaScript is laxer), a query over
+  1 KiB, a `.mnext` the app parses differently from the packer (wrong hash, not canonical), build
+  output that drifts from the sources.
+- Out of scope: the guide page in docstr-app's site, the app itself (it does not change).
+- Coverage limits: the Linux/Windows hosts are not run; hosted CI is not consulted.
+
+## Prerequisites
+
+- Node 22, `npm`, from the marknode repo root: `cd extensions && npm ci`.
+- For scenarios 3 and 4: a docstr-app checkout at `origin/main` (throwaway worktree), a sibling
+  `karijini` worktree (with `git submodule update --init --recursive`), `appdev config --product-type marknode`,
+  an empty `frontend/dist/index.html`, and `python3 scripts/build_script_host.py --stage all`.
+- For scenario 5: a MarkNode build with extensions (2.3.0 or newer) started on an isolated data
+  directory (`KARIJINI_TEST_APP_DATA_DIR=<dir>`, `dev-isolation` build); never your own app data.
+
+## Manual testing
+
+### 1. Local CI equivalent and reproducible build
+
+Proves: "`npm run build` then `git diff --exit-code` is clean"; "committed ... canonical".
+Surface: backend. Exercises: `extensions/build.mjs`, `extensions/pack.mjs`, `extensions/examples/*`.
+
+1. `cd extensions && npm ci && npm run typecheck && npm run build && npm test`. Expected: all exit 0, 83 tests pass.
+2. `git add -A` (so new files are tracked), `npm run build` again, `git status --porcelain`.
+   Expected: no `MM`/` M`/`??` lines (nothing changed by the rebuild); `git diff --exit-code` exits 0.
+3. `shasum -a 256 examples/*/*.mnext examples/*/scripts/*.js` before and after a further `npm run build`.
+   Expected: identical output.
+
+### 2. Acceptance behaviour through the built scripts (fake context)
+
+Proves every acceptance criterion except the app-side ones. Surface: backend.
+Exercises: `examples/replace-terms/src/*.ts`, `scripts/*.js`, `test/replace-terms.test.mjs`.
+
+1. `cd extensions && node --test test/replace-terms.test.mjs test/pack.test.mjs`. Expected: all pass.
+2. Review the fake against `types/marknode.d.ts`: `find` options (`regex`, `wholeWord`, `caseSensitive`, `skip: 'code'`, `node`),
+   `groups.byIndex` (`''` for a group that did not take part), `ui.review`/`ui.select`/`replaceText` shapes,
+   and that every backslash escape written is one the Rust `regex` crate accepts (punctuation only).
+
+### 3. The app agrees with the packer
+
+Proves: "`.mnext` files ... canonical"; "package hash matching the file's SHA-256". Surface: backend (real app crate).
+Exercises: `pack.mjs`, the app's `extensions::package::Package`.
+
+1. In the throwaway docstr-app worktree add `src-tauri/tests/probe_pack_tmp.rs` that, for each of the two files, calls
+   `Package::parse(&bytes, ExtensionOrigin::Package)` and asserts `hash() == sha256(bytes)`, `canonical_bytes() == bytes`, `check_size()` ok.
+2. `cd src-tauri && cargo test --features marknode --test probe_pack_tmp -- --nocapture`.
+   Expected: passes; the printed hash equals `shasum -a 256` of each file; files hold exactly the manifest scripts and `data/terms.md`.
+
+### 4. Scripts in the real script host with the real `find`
+
+Proves: the queries are accepted by the real Rust regex `find`; the scripts run in the sandboxed guest.
+Surface: backend (real `marknode-script-host` over its framed protocol, real `doc_ops_core` `find`).
+Exercises: `scripts/replace.js`, `scripts/find-next.js`, `data/terms.md`.
+
+1. Build the host (`python3 scripts/build_script_host.py --stage all`) and a bridge example in `crates/doc_ops_core/examples/`
+   that reads `{text, input}` lines and prints `execute_snapshot_read("find", ...)` (`--features test-support`).
+2. Drive each built script through `scripts/verify_script_host.py`'s `Host` class (see the evidence copy of `drive.py`), answering
+   `doc.find` with the bridge, `readTable` from `terms.md`, `ui.review` with every item, `doc.replaceText` by applying the edits.
+   Expected: `find` never errors; Replace terms offers MarkNode/GitHub/email (code fence and `E-MAIL` untouched), one `replaceText`;
+   a target limits to its section; Find next term moves, wraps, and toasts "No terms found"; a table-less dictionary throws
+   "The dictionary data/terms.md has no table with Find and Replace with columns"; 1200 matches review 1000 with the note;
+   400 spellings take 6 `find` calls.
+
+### 5. In the app (manual; not run unattended)
+
+Start at: MarkNode (2.3.0+) on an isolated data directory with a document containing `Marknode`, `Github`, `e-mail`.
+
+1. **Tools > Templates & Extensions… > Extensions > Import…**, choose `example.replace-terms.mnext`. Expected: preview names "Replace terms"; **Install** succeeds.
+2. In the editor type `/` and choose **Replace terms**. Expected: a review titled "Replace terms" lists each change (label = replacement, detail = note), apply button "Replace".
+3. Press **Replace**. Expected: all accepted text replaced; one Undo reverts all.
+4. Run **Find next term** repeatedly. Expected: each term is selected in turn, wrapping after the last; with no terms, toast "No terms found".
+5. **Data > terms.md > Open**, delete the table, save, run either command. Expected: failure message "The dictionary data/terms.md has no table with Find and Replace with columns".
+
+## Cleanup
+
+Remove the probe worktrees (`git worktree remove --force`), isolated data directories, and temporary test files.

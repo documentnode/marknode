@@ -12,6 +12,7 @@ This folder is the authoring kit: the [type definitions](types/marknode.d.ts), t
 - [The two forms of extension](#the-two-forms-of-extension)
 - [The script](#the-script)
 - [The API](#the-api)
+- [Worked example: Replace terms](#worked-example-replace-terms)
 - [Permissions and approval](#permissions-and-approval)
 - [Limits](#limits)
 - [Undo and failure](#undo-and-failure)
@@ -115,8 +116,11 @@ Rules:
   `data/` needs no manifest entry; a script reads it with `extension.readData` and `extension.readTable`.
 - A package is at most 256 KiB, measured in `.mnext` form (below).
 
-The [`section-tools`](examples/section-tools/) example is a complete package. To try it, copy the
-folder into your extensions folder as `example.section-tools` (its `id`); `src/` is ignored there.
+The [`section-tools`](examples/section-tools/) and [`replace-terms`](examples/replace-terms/)
+examples are complete packages; the second also has a `data/` file. To try one, import its
+committed `.mnext` file (`example.section-tools.mnext`, `example.replace-terms.mnext`; see
+[Packaging](#packaging-mnext)), or copy its folder into your extensions folder under its `id`
+(`src/` is ignored there).
 
 ## The script
 
@@ -175,10 +179,11 @@ path came from; a bare `{ indexPath }` is refused with `invalid`. The types enfo
 |---|---|---|
 | `doc.outline()` | `doc.read` | Returns the outline tree and the document `version` |
 | `doc.readSection(node?)` | `doc.read` | Returns a section's Markdown and `version` |
-| `doc.find(query, options?)` | `doc.read` | Returns every occurrence of a literal or regex search (Rust `regex` syntax, not JS `RegExp`; `regex`, `caseSensitive`, `wholeWord`, as in Find in Files), in the document or one `node`'s section, with its text range, the matched text, up to 40 UTF-16 code units (JS string length) of the same line on each side, and its node. `skip: 'code'` searches only prose; `limit` (1 to 1000, default 1000) caps the matches and sets `truncated` |
+| `doc.find(query, options?)` | `doc.read` | Returns every occurrence of a literal or regex search (Rust `regex` syntax, not JS `RegExp`; `regex`, `caseSensitive`, `wholeWord`, as in Find in Files), in the document or one `node`'s section, with its text range, the matched text, up to 40 UTF-16 code units (JS string length) of the same line on each side, and its node. The query is at most 1,024 bytes; a regex search also returns each match's capture `groups` (`byIndex`, `byName`; a group that did not take part is `''`). `skip: 'code'` searches only prose; `limit` (1 to 1000, default 1000) caps the matches and sets `truncated` |
 | `doc.insert(node, position, markdown)` | `doc.write` | Inserts Markdown `before`, `after`, `into` or in place of (`replace`) a node |
 | `doc.replaceSection(node, markdown)` | `doc.write` | Replaces a section |
 | `doc.applyTemplate(node, name, values, position)` | `doc.write` | Applies one of the user's templates by name |
+| `doc.replaceText(edits)` | `doc.write` | Replaces the text of each `{ range, text }` edit in one write, so the run is one undo step. The ranges are text ranges read in this run (for example a `doc.find` match's `range`), all of one version, and must not overlap. Returns the new `version` and the ranges of the written text, which `ui.select` accepts |
 
 Templates (personal, team, and those contributed by enabled extensions) can be read without a
 permission by `applyTemplate`.
@@ -206,6 +211,34 @@ permission, and the calls are not counted as operation calls:
 | `extension.readTable(path, index?)` | Returns the rows of the `index`-th (default first) GFM table in the Markdown file `data/<path>` as objects keyed by the header cells' plain text, in header order, except that headers that are whole numbers come first, as JavaScript orders them; cell values are plain text (inline Markdown removed, an escaped pipe becomes `|`). A key is trimmed; an empty header is `column<N>` (its 1-based position); a repeated header gets `_2`, `_3`, … `not-found` when the file or the table does not exist, `invalid` for a file that is not `.md` or an index that is not a non-negative integer, `too-large` when the rows would not fit in a 4 MiB reply or the table is too large to parse (split it across files) |
 
 A script reads the package the run started with; a data file you save while MarkNode runs is seen by the next run.
+
+## Worked example: Replace terms
+
+[`examples/replace-terms/`](examples/replace-terms/) (`example.replace-terms`) replaces the terms of
+a dictionary after the user has reviewed each change, and selects the next term. It uses `doc.find`,
+`doc.replaceText`, `selection`, `ui.review`, `ui.select` and a data file:
+
+- **The dictionary is a data file.** [`data/terms.md`](examples/replace-terms/data/terms.md) holds a
+  table with the columns `Find` (spellings separated by `;`), `Replace with`, `Match case` (`yes` or
+  not) and `Note`. `loadTerms` in [`src/terms.ts`](examples/replace-terms/src/terms.ts) reads it with
+  `extension.readTable('terms.md')`; a user edits it with **Data → Open** in the Extensions section,
+  and the next run uses it. Without a `Find` and `Replace with` table the commands throw "The
+  dictionary data/terms.md has no table with Find and Replace with columns".
+- **Few `find` calls.** A run may make 200 operation calls and a `find` query is at most 1,024 bytes,
+  so `buildQueries` combines the spellings of each case class (`caseSensitive` false or true), longest
+  first, as `(spelling1)|(spelling2)|…`, escaped for the Rust `regex` syntax and cut into queries under
+  1 KiB. The call uses `regex: true, wholeWord: true, skip: 'code'`, and `groups.byIndex` tells which
+  spelling, hence which term, matched. About one call per kibibyte of spellings.
+- **Replace terms** (`src/replace.ts`) calls `collectMatches` over the target's section (`node:
+  context.target`) or the whole document, drops matches whose text already equals the replacement
+  (and matches overlapping an earlier one, which `ui.review` refuses), reviews the rest with
+  `ui.review(items, { title: 'Replace terms', applyLabel: 'Replace', note })` where each item is
+  `{ range, replacement, label: replacement, detail: note }`, and writes the accepted items with one
+  `doc.replaceText`. Past 1,000 changes it reviews the first 1,000 and sets `note` to "Showing the
+  first 1000; run again for the rest".
+- **Find next term** (`src/find-next.ts`) selects the first match that starts at or after the end of
+  `selection.range` (the document start when `selection` is `null`), else the first match of the
+  document, with `ui.select(match.range)`. It writes nothing.
 
 ## Permissions and approval
 
@@ -285,6 +318,20 @@ one-file extension is packed into the same format (as a package with a single `s
 **Export…** in the Extensions section writes `<id>-<version>.mnext`; importing it again gives the
 same id.
 
+The file is in **canonical form**: object keys sorted by UTF-8 byte order at every level, no
+insignificant whitespace, no trailing newline. The SHA-256 of these bytes is the package hash the
+app shows under **Technical details**. The manifest is written as the app re-serialises it, so
+`products` is left out when it is `["marknode"]`, and `description`, `author` and empty `commands`,
+`menus`, `templates`, `mindThemes` and `previewStyles` are left out when absent or empty.
+
+`npm run build` packs every package in `examples/` (see [`pack.mjs`](pack.mjs), which mirrors the
+app's canonical serialisation): after bundling it writes `<id>.mnext` beside the `manifest.json`,
+holding the manifest, the manifest's scripts, templates, themes and styles, and every
+`data/<name>.md`, `.json` or `.txt` file. It refuses a path outside the rules above, a file that is
+not UTF-8 and a result over 256 KiB. The file name has no version, so a link to it stays valid.
+The committed `.mnext` files are [`example.section-tools.mnext`](examples/section-tools/example.section-tools.mnext)
+and [`example.replace-terms.mnext`](examples/replace-terms/example.replace-terms.mnext).
+
 ## Installing
 
 Open **Templates & Extensions…** and choose the **Extensions** section:
@@ -326,8 +373,9 @@ How the build finds entries (`build.mjs`):
 - An example folder **with** `manifest.json` is a package. Each command's `script`
   (`scripts/<name>.js`) is built from `src/<name>.ts`. Any other file in `src/` is a shared module
   for the commands to import (such as `section.ts`).
-- The built `.js` files are committed, and CI fails when a committed file differs from what the
-  build produces.
+- After bundling, every package gets its `<id>.mnext` (see [Packaging](#packaging-mnext)).
+- The built `.js` files and the `.mnext` files are committed, and CI fails when a committed file
+  differs from what the build produces.
 
 ## Repository layout
 
@@ -338,10 +386,13 @@ extensions/
   types/marknode.d.ts         the script API; generated with each release, do not edit
   builtin/                    built-in extensions that ship with MarkNode (README.md for now)
   examples/hello-world/       one-file extension: src/hello-world.ts builds to hello-world.js
-  examples/section-tools/     package: manifest.json, src/*.ts built to scripts/*.js
+  examples/section-tools/     package: manifest.json, src/*.ts built to scripts/*.js, example.section-tools.mnext
+  examples/replace-terms/     package with a data file: manifest.json, data/terms.md, src/*.ts, example.replace-terms.mnext
   package.json, package-lock.json   pins typescript and esbuild
   tsconfig.json               strict TypeScript; checks the examples and built-ins
-  build.mjs                   the esbuild build
+  build.mjs                   the esbuild build, then the packing of each examples/ package
+  pack.mjs                    the canonical `.mnext` packer build.mjs uses
+  test/                       Node tests (npm test)
 ```
 
 `types/marknode.d.ts` is produced from MarkNode's own operation table when a release is prepared;
