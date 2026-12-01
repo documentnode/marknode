@@ -86,14 +86,14 @@ Exercises: `scripts/replace.js`, `scripts/find-next.js`, `src/terms.ts` (`search
    Drive `replace.js` through `Host` as in scenario 4, `ui.review` accepting every item, and record per run: `find` calls, matches returned, `find` seconds, wall seconds.
 3. Expected (release bridge, Apple silicon, an otherwise idle machine): every run ends `Done` with no error; 600 items at N = 600 (one per line), 1000 items from N = 1000 up, in
    document order, with the note "Showing the first 1000; run again for the rest" from N = 1200; 21 `find` calls (11 with `limit: 48`, then 10 with the limit each needs);
-   2,300 to 5,000 matches returned; wall time about 2.1 to 3.0 s (600 to 1,200 lines), 3.3 s (1,500), 3.4 s (2,000 and 3,000), 3.6 to 3.9 s (10,000), with
+   2,300 to 5,000 matches returned; wall time about 2.1 to 3.0 s (600 to 1,200 lines), 3.1 s (1,500), 3.3 s (2,000 and 3,000), 3.5 to 3.9 s (10,000), with
    about ±0.5 s of run-to-run noise; there is no note at exactly 1,000 changes (N = 1,000).
    Before the growing searches the same documents ran into `limit-time` from 2,000 lines up (the first search alone returned up to 17 x 1000 matches).
    With the debug bridge (as in scenario 4) each `find` is slower, so from about 2,000 lines the run stops starting searches at 3 s (counted from the start of the command),
-   reviews the first changes known (about 150 to 260) with the note "Showing the first N; the search stopped early to stay within the time a command may take. Run again for the rest",
+   reviews the first changes known (about 150 to 300; up to about 500 with the all-wrong document at 10,000 lines) with the note "Showing the first N; the search stopped early to stay within the time a command may take. Run again for the rest",
    and still ends `Done` within about 2.5 to 3.9 s: no `limit-time`.
-4. The same with every line `<name lowercase> and <name lowercase> and <Name without spaces>` (all wrong): 22 `find` calls, about 2,300 matches returned, 2.3 to 2.5 s at 600 to 10,000 lines.
-5. `find-next.js` with the selection at no selection / the middle line / the last line: 11 calls and 0.4 to 0.5 s from the start; 21 calls and about 1.1 to 1.3 s when the selection is past
+4. The same with every line `<name lowercase> and <name lowercase> and <Name without spaces>` (all wrong): 22 `find` calls, about 2,300 matches returned, 2.1 to 2.4 s at 600 to 10,000 lines.
+5. `find-next.js` with the selection at no selection / the middle line / the last line: 11 calls and 0.4 to 0.5 s from the start (0.56 s at 10,000 lines); 21 calls and about 1.1 to 1.2 s (1.39 s at 10,000 lines) when the selection is past
    what the first 1000 matches reach (the command wraps to the first match, as it did when every query was searched for 1000 matches); never an error.
 
 ### 5. In the app (manual; not run unattended)
@@ -107,6 +107,7 @@ Start at: MarkNode (2.3.0+) on an isolated data directory with a document contai
 5. Run again for the rest: paste 1,500 lines of `Marknode`, run **Replace terms** and press **Replace**. Expected: the first review lists 1,000 changes with the note "Showing the first 1000; run again for the rest". Run it again. Expected: 500 changes, no note; after **Replace**, a third run toasts "No terms to replace".
 6. Nested terms: add rows `google docs; Google docs` → `Google Docs` and `Docs` → `documents` to `terms.md`, and type `Open Google Docs and the Docs folder.` Run **Replace terms**. Expected: one change, the second `Docs`; the `Docs` inside `Google Docs` is not offered.
 7. Replacements with a non-word edge: add rows `dotnet; NET` → `.NET`, `Csharp; C` → `C#` (match case `yes`) and `Yahoo; yahoo` → `Yahoo!` (match case `yes`) to `terms.md`, and type `Build with .NET and dotnet, in C# and Csharp, on Yahoo! and yahoo.` Run **Replace terms** and press **Replace**, then run it again. Expected: the first review lists `dotnet`, `Csharp` and `yahoo` only (the existing `.NET`, `C#` and `Yahoo!` are correct text and are not offered, `NET` inside `.NET` included); the second run toasts "No terms to replace".
+   Case variants of a replacement: with the row `dotnet; NET` → `.NET` (Match case `no`), type `Built on ASP.net and .Net, now .NET.` Run **Replace terms**. Expected: the review lists `.net` of `ASP.net` and `.Net`, each replaced whole (the result is `Built on ASP.NET and .NET, now .NET.`, never `..NET`), and a second run toasts "No terms to replace". The row `Node; NodeJS; node js` → `Node.js` on `Install node.js` replaces `node.js` whole (`Node.js`, never `Node.js.js`). With Match case `yes` the replacement is exact: `.Net` is left alone.
 8. **Data > terms.md > Open**, delete the table, save, run either command. Expected: failure message "The dictionary data/terms.md has no table with Find and Replace with columns".
 
 ## Cleanup

@@ -240,18 +240,29 @@ a dictionary after the user has reviewed each change, and selects the next term.
   of their own without `wholeWord`, with `\b` written only at an edge that is a word character
   (`(\.NET\b)`, `(\bYahoo!)`, `(\bC\#)`), so `NET` → `.NET` leaves a `.NET` already in the document
   alone instead of turning it into `..NET` (they match inside `ASP.NET` too, as the correct text
-  that is there). Spellings keep the whole-word rule: giving them the same treatment would change
-  where `C++` and `.NET` match, for every dictionary.
+  that is there). The replacement of a row with Match case `no` is searched without regard to case
+  (as an implicit spelling of its row), so `.Net` and `.net` are matched whole and proposed as `.NET`,
+  where the spelling `NET` inside them would have given `..NET`; the replacement of a Match case `yes`
+  row is exact. These queries come after the ones of the spellings (those of Match case `no` rows
+  first), so a spelling's match wins at one range. A replacement made of punctuation only (`—`, `&`)
+  matches every occurrence of it, wherever it stands, and each occurrence is a match returned: it costs
+  search volume in a large document, so prefer a replacement with a word in it. Spellings keep the
+  whole-word rule: giving them the same treatment would change where `C++` and `.NET` match, for
+  every dictionary.
 - **Longer correct text shields a shorter spelling.** The matches of all queries are merged in
   document order and a match overlapping one that starts earlier (or, at the same start, a longer
   one) is dropped before anything else, so the correct `Google Docs` (a spelling of its own row, or
   an identity row such as `Google Docs` → `Google Docs`) keeps a row for `Docs` from proposing a
   change inside it. Only then are matches equal to their replacement dropped. Replace terms also
-  searches every row's replacement as correct text (an extra exact entry in the match-case
-  queries, left out when a spelling of the same row in the ignore-case class already matches the
-  replacement, such as `Marknode` for `MarkNode`: that match shields it, and the entry would only
-  return each occurrence twice; it stays when a spelling can start inside the replacement and end
-  beyond it), so `Node`, `NodeJS` and `node js` → `Node.js` leave the `Node.js` already in the
+  searches every row's replacement as correct text (an extra entry in the case class of its row: for
+  a Match case `no` row an implicit spelling in the ignore-case queries, so a case variant such as
+  `node.js` is matched whole and proposed as `Node.js` instead of being searched for `node`; for a
+  Match case `yes` row an exact entry in the match-case queries). It is left out when a spelling of
+  the same row in the ignore-case class already matches the replacement, such as `Marknode` for
+  `MarkNode`: that match shields it, and the entry would only return each occurrence twice. A Match
+  case `no` replacement that a spelling can start inside and end beyond also gets an exact entry in
+  the match-case queries, where a match-case spelling would otherwise match inside it. So `Node`,
+  `NodeJS` and `node js` → `Node.js` leave the `Node.js` already in the
   document alone, and once the changes are accepted a run again proposes nothing unless a limit
   below applies (a spelling that can match inside another row's correct text and consume what
   follows, a search that stopped early); Find next term does not search replacements, because a
@@ -303,7 +314,9 @@ a dictionary after the user has reviewed each change, and selects the next term.
   and the write, and fewer than 3 s have passed since the command started. A query not searched
   again keeps its first-pass matches. The second pass rebuilds each spelling:
   - a case-sensitive spelling that is its replacement is dropped;
-  - a case-insensitive spelling that is its replacement up to case (`Marknode` for `MarkNode`)
+  - a case-insensitive spelling that is its replacement up to case (`Marknode` for `MarkNode`; also
+    the implicit spelling of a Match case `no` replacement, a replacement with a non-word edge
+    included, which keeps its `\b` at a word-character edge: `((?:...)\b)`)
     becomes the group of every case variant of the replacement except the replacement itself,
     written with inline flags: for each position where the replacement's character has another
     case, `(?-i:<exact prefix><other case>)` followed by the rest under the query's
@@ -319,9 +332,11 @@ a dictionary after the user has reviewed each change, and selects the next term.
     it and consume the text after it, which shielding cannot give back;
   - correct text left out of a query no longer shields a shorter spelling inside it, so the
     second pass restores that: using the `before` and `after` of each match (up to 40 UTF-16 units
-    of its line on each side), every whole-word occurrence of a left-out replacement overlapping
-    the match is treated as a match of its own. It sees only what lies within that context; a
-    left-out replacement longer than the context is not recognised.
+    of its line on each side), every occurrence of a left-out replacement overlapping the match is
+    treated as a match of its own: whole-word, or, for a replacement with a non-word edge that is
+    searched without `wholeWord`, with a word boundary only at an edge that is a word character. Its
+    exact text only: a case variant of it is still found by the rebuilt query. It sees only what
+    lies within that context; a left-out replacement longer than the context is not recognised.
   The matches are merged in the order of the first-pass queries, so two rows that match one range
   win the same way as in the first pass. The result is cut at the earliest last match of a query
   that is still truncated, so it is the first changes in document order, and the review carries
@@ -350,13 +365,19 @@ a dictionary after the user has reviewed each change, and selects the next term.
   per query; past what the first 1,000 matches reach it reads about 2,000 matches to know that, and
   wraps. When the search stops early (the time budget or the calls ran out, as for Replace terms)
   and no match it knows is at or after the selection, it toasts that the search stopped early
-  rather than wrap to the first term, which would skip the ones in between. Limit: the first
-  1,000 matches are those of the merged list, and a query that came back truncated at 1,000
-  can hold fewer list entries than that when the matches of another case class overlap and
-  replace them (`Node` ignoring case, `Node Node` matching case, on 1,200 lines of `Node
-  Node`: the 1,000 matches of the first query are 500 lines, which are only 500 entries of
-  the list), so a selection past them wraps although a search without limits would still find a
-  term; the same per-query limit as the consumption above.
+  rather than wrap to the first term, which would skip the ones in between. A query that grows is
+  allowed to grow until its last match reaches the earliest last match of a query already at 1,000
+  matches (by position, so a query that ends on that query's line grows too, straight to 1,000).
+  Limit: the first 1,000 matches are those of the merged list, and a query that came back
+  truncated at 1,000 can hold fewer list entries than that when the matches of another case class
+  overlap and replace them (`Node` ignoring case, `Node Node` matching case, on 1,200 lines of
+  `Node Node`: the 1,000 matches of the first query are 500 lines, which are only 500 entries of
+  the list). A selection past them would find a term in a search without limits; the command
+  toasts "Found no term after the selection among the 500 the search could read before a query
+  reached its limit of 1000 matches" instead of wrapping, since the list ends where that query
+  does, not where the document does. (A document with 1,000 or more list entries, and a selection
+  after the 1,000th, wraps to the first, as the first 1,000 matches are what the command
+  searches.)
 
 ## Permissions and approval
 
