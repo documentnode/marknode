@@ -226,11 +226,19 @@ export interface ReviewOptions {
   note?: string;
 }
 
-/** The selection the command was invoked with: the editor's main selection (its cursor when empty). */
+/**
+ * The selection the command was invoked with: the editor's main selection (its cursor when empty).
+ * The `/` menu opens only at the start of a line (after any indentation) and typing the `/` replaces
+ * any selected text, so a command run from it normally gets that cursor. Selected text reaches a
+ * command from **Run Extension Command…**, a node menu, or **Run Again** after a conflict.
+ */
 export interface Selection {
   /** A range of the run's first version; a cursor has equal ends. */
   range: TextRange;
-  /** The selected text: empty for a cursor, `null` when it is longer than 1 MiB. */
+  /**
+   * The selected text: empty for a cursor; `null` when it is longer than 1 MiB as UTF-8, or when a
+   * shorter text, once escaped, overflows the message that starts the run.
+   */
   text: string | null;
 }
 
