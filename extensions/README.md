@@ -141,9 +141,13 @@ export default async function ({ doc, target, ui }) {
   script addresses nodes itself (`ui.pick` can ask the user to choose one).
 - **`selection`** is the editor's main selection when the command started, as `{ range, text }`:
   `range` is a text range of the document as the run first sees it, `text` the selected text (empty
-  for a cursor, `null` above 1 MiB). From the `/` menu it is the cursor where the `/` was typed. It
-  is `null` without the `doc.read` permission, when no editor shows the document, and in Preview
-  only.
+  for a cursor). `text` is `null` when the selection is longer than 1 MiB, and can also be `null`
+  for a shorter one whose text, escaped for the message that starts the run, no longer fits that
+  message (many quotes, backslashes or control characters); `range` is still given. The `/` menu
+  opens only at the start of a line (after any indentation), and typing the `/` replaces any
+  selected text, so a command run from it always gets the cursor where the `/` was typed: selected
+  text reaches a command only from **Run Extension Command…** or a node menu. `selection` is `null`
+  without the `doc.read` permission, when no editor shows the document, and in Preview only.
 - **Errors** thrown by a `doc.*`, `ui.*` or `extension.*` call are `Error`s with a string `code` property
   (see [Error codes](#error-codes)). They can be caught; an uncaught error ends the run and the
   document is left unchanged.
