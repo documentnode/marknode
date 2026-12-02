@@ -119,7 +119,7 @@ export const RESERVED_SEARCH_ROUNDS = 2;
  * 10 µs for each array made), a unit costs 9 to 21 µs, about 13 µs, for every shape of dictionary tried.
  * The correct text (the replacements, the spellings that are their row's replacement, and the replacements with a
  * non-word edge) is looked at in full, and only this safety bound stops it: a pair of correct texts in one query changes
- * correct text, so no realistic dictionary may reach the bound. A text costs 15 to 35 units (800 rows of phrases that
+ * correct text, so no realistic dictionary may reach the bound. A replacement of a few words costs 12 to 35 units and about 3 more for each further word (800 rows of phrases that
  * share words, 10,000; 2,000 rows `Pro Xn` and `Xn Pro`, 65,000; 300 rows with replacements of 100 words drawn from 40
  * common ones, 90,000), and replacements of hundreds of repeated words cost millions (249 replacements of `a a ... a`
  * of 2 to 250 words, 14 million units, about 3 minutes in the script host), which is what the bound is for: it is
@@ -921,9 +921,9 @@ function buildEntriesOfCaseClass(terms: readonly Term[], caseSensitive: boolean,
  * (`Open Google Docs Editor Pro.`: the `Docs Editor` dropped inside the correct `Google Docs` consumes the `Editor` of
  * the correct `Editor Pro`, and `Pro` is proposed beside it). So the correct text is searched in queries that hold no
  * spelling (a spelling of a row that is also its replacement, an identity row, is correct text and goes there), and in
- * every query no two texts that can overlap in a document share it (`packEntriesWithoutOverlap`), as far as the work
- * correct text is looked at in full (`MAX_CORRECT_TEXT_OVERLAP_CHECK_WORK` is a safety bound only), and the spellings as far as
- * their own work budget goes (`SPELLING_OVERLAP_CHECK_WORK_PER_ENTRY`).
+ * every query no two texts that can overlap in a document share it (`packEntriesWithoutOverlap`): the correct text always, being looked at in full
+ * (`MAX_CORRECT_TEXT_OVERLAP_CHECK_WORK` is a safety bound only), and the spellings as far as their own work budget goes
+ * (`SPELLING_OVERLAP_CHECK_WORK_PER_ENTRY`).
  * The queries, in this order, which also decides which row wins when two matches have one range (an ignore-case row wins
  * over a match-case row):
  * 1. the spellings of the ignore-case rows, except those that are their row's replacement up to case;

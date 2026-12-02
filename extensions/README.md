@@ -291,10 +291,11 @@ a dictionary after the user has reviewed each change, and selects the next term.
   (a text that only begins like another, `Docs` and `Docs Editor`, does not count: the longer one is
   tried first). A dictionary costs a query or two more for this, only where texts overlap: the shipped
   three rows need four queries. The detection is exact, but the script host is slow, so it is bounded where nothing real reaches the bound.
-  The correct text, and the replacements with a non-word edge, are always looked at in full: about 15 to 35 units of work for
-  each replacement, a unit being about 13 µs, so about 0.1 s for 300 rows; only a safety bound of 150,000 units, about
+  The correct text, and the replacements with a non-word edge, are always looked at in full: about 12 to 35 units of work for
+  a replacement of a few words, and about 3 units more for each further word (300 units for one of 100 words), a unit being about 13 µs, so
+  about 0.1 s for 300 short rows; only a safety bound of 150,000 units, about
   2 s, stops it (`MAX_CORRECT_TEXT_OVERLAP_CHECK_WORK`), reached by dictionaries built to reach it, such as
-  replacements of hundreds of repeated words, and not by 800 rows of phrases that share words (10,000 units), 2,000
+  hundreds of replacements that each hold hundreds of repeated words, and not by 800 rows of phrases that share words (10,000 units), 2,000
   rows of `Pro Xn` and `Xn Pro` (65,000 units) or 300 rows of replacements of 100 words from 40 (90,000 units). The spellings have a budget of their own, because a lost spelling only
   loses a change: 16 units for each spelling, at least 20,000 (`SPELLING_OVERLAP_CHECK_WORK_PER_ENTRY`,
   `MIN_SPELLING_OVERLAP_CHECK_WORK`), about 0.26 s at least. It covers the 282 real Microsoft and Azure
@@ -337,8 +338,8 @@ a dictionary after the user has reviewed each change, and selects the next term.
   the budget, on `Open Google Docs Editor Pro.`, the match-case query finds `Docs
   Editor` (dropped: it starts inside `Google Docs`) and has consumed the `Editor` that `Editor Pro`
   needs, so only `Google Docs` is proposed, and the next run proposes `Editor Pro`. The correct text
-  is not affected unless it reaches the safety bound above (hundreds of replacements that each hold
-  hundreds of repeated words): then a spelling inside it is no longer shielded and can be changed. One regex over all rows would not do
+  is not affected unless it reaches the safety bound above (about 500 rows of replacements of 100
+  words drawn from 40 common ones, or fewer rows of longer replacements): then a spelling inside it is no longer shielded and can be changed. One regex over all rows would not do
   this, but it would not fit 1 KiB. (3) Where two correct texts, or a replacement and a spelling of
   another row, overlap, the earlier match wins, as in one scan of the text: with `the google` →
   `The Google`, `gd` → `Google Docs` and `docs` → `documents` on `see the Google Docs`, `the Google` is

@@ -2167,7 +2167,7 @@ const MICROSOFT_PRODUCT_NAMES = [
   'Key Vault', 'Logic Apps', 'App Service', 'Front Door',
 ];
 
-test('correct texts that overlap are never packed together, however many there are: 72 real product names beside `explorer`', async () => {
+test('correct texts that overlap are never packed together: 72 real product names beside `explorer`', async () => {
   // Each name has one lower-case spelling, so the replacement is the correct text of its row. `Microsoft Azure`, `Azure Storage` and `Storage Explorer` hold each other's starts, and so do dozens of other names; in one query the match of `Microsoft Azure` would consume `Azure`, and `Explorer` would be proposed as `File Explorer` inside the correct `Storage Explorer`.
   const rows = [...MICROSOFT_PRODUCT_NAMES.map((name) => [name.toLowerCase(), name]), ['explorer', 'File Explorer']];
   const lines = ['Open Microsoft Azure Storage Explorer to browse blobs.', 'Open Storage Explorer to browse blobs.', 'Install Microsoft Azure DevOps Server today.', 'Open explorer to browse files.'];
@@ -2175,6 +2175,47 @@ test('correct texts that overlap are never packed together, however many there a
   const queries = await replaceQueriesOf(rows);
   assert.ok(!hasQueryWithBoth(queries, 'Microsoft Azure', 'Azure Storage'));
   assert.ok(!hasQueryWithBoth(queries, 'Azure Storage', 'Storage Explorer'));
+});
+
+test('correct texts that overlap stay apart at the scale of a large dictionary: 2,000 rows `Pro Xn` and `Xn Pro` (about 65,000 units of work)', async () => {
+  // `Pro X5` ends with the `X5` that `X5 Pro` begins with: the 2,000 pairs are 2,000 overlaps, found only by looking at all 4,000 correct texts. The safety bound of
+  // `MAX_CORRECT_TEXT_OVERLAP_CHECK_WORK` (150,000 units) must not be reached by them: with it at 5,000, 10,000 or 50,000 units the later pairs would share a query.
+  const pairCount = 2000;
+  const rows = Array.from({ length: pairCount }, (_, index) => [[`proxspell${index}`, `Pro X${index}`], [`xproSpell${index}`, `X${index} Pro`]]).flat();
+  const queries = await replaceQueriesOf(rows);
+  const queryIndexByText = new Map();
+  queries.forEach(([, query], queryIndex) => {
+    for (const [, text] of query.matchAll(/\(([^()]*)\)/g)) {
+      if (/^(Pro X|X\d+ Pro)/.test(text)) queryIndexByText.set(text, queryIndex);
+    }
+  });
+  assert.equal(queryIndexByText.size, 2 * pairCount);
+  const sharedPairs = [];
+  for (let index = 0; index < pairCount; index++) {
+    if (queryIndexByText.get(`Pro X${index}`) === queryIndexByText.get(`X${index} Pro`)) sharedPairs.push(index);
+  }
+  assert.deepEqual(sharedPairs, []);
+});
+
+test('spellings that overlap are looked at in full with the budget for each spelling, above the 20,000 units of the least budget: 1,300 other spellings and a chain of 700 rows', async () => {
+  // The chain of 700 rows needs more than 20,000 units (a chain of 550 rows already does here), over `MIN_SPELLING_OVERLAP_CHECK_WORK` (20,000), and under what `SPELLING_OVERLAP_CHECK_WORK_PER_ENTRY` gives for each of the 2,000 spellings (32,000). The 1,300 others are not their row's replacement up to case, so they are spellings.
+  // With no budget for each spelling the tail of the chain would be packed as the queries fill, `alpha690 alpha691` beside `alpha691 alpha692`.
+  const soloRows = Array.from({ length: 1300 }, (_, index) => [`solo${index}`, `Unit${index}`, 'no']);
+  const queries = await replaceQueriesOf([...soloRows, ...chainRows(700)]);
+  const shared = [];
+  for (let index = 0; index < 699; index++) {
+    if (hasQueryWithBoth(queries, `alpha${index} alpha${index + 1}`, `alpha${index + 1} alpha${index + 2}`)) shared.push(index);
+  }
+  assert.deepEqual(shared, []);
+});
+
+test('the characters of the spellings are charged to the overlap check: 150 spellings of 900 characters use up the budget that a chain of 500 rows alone leaves unspent', async () => {
+  // Each long spelling is a query of its own (a query holds 1 KiB), so 150 of them are 135,000 characters, a scan charge of about 4,200 units (`CHARACTERS_SCANNED_PER_WORK`: 32 characters for each unit).
+  // The chain of 500 rows needs most of the 20,000 units of `MIN_SPELLING_OVERLAP_CHECK_WORK` (alone it is looked at in full), so with the charge the tail of the chain is packed as the queries fill.
+  const sharedPairsOf = (queries) => Array.from({ length: 499 }, (_, index) => index).filter((index) => hasQueryWithBoth(queries, `alpha${index} alpha${index + 1}`, `alpha${index + 1} alpha${index + 2}`));
+  assert.deepEqual(sharedPairsOf(await replaceQueriesOf(chainRows(500))), []);
+  const longRows = Array.from({ length: 150 }, (_, index) => [`long${index}${'x'.repeat(900)}`, `Replacement${index}`, 'no']);
+  assert.ok(sharedPairsOf(await replaceQueriesOf([...longRows, ...chainRows(500)])).length > 0);
 });
 
 test('correct texts that overlap stay apart behind many pairs: 10 `Microsoft ProductN` and `ProductN Online` pairs, then `Docs Editor`, `Editor Pro Node`, `Pro Node` and `Node`', async () => {
