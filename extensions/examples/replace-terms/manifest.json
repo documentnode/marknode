@@ -1,0 +1,21 @@
+{
+  "id": "example.replace-terms",
+  "name": "Replace terms",
+  "version": "1.0.0",
+  "minAppVersion": "2.3.0",
+  "description": "Example package: replace the terms of a dictionary after you review each change.",
+  "author": "Document Node Pty Ltd",
+  "products": ["marknode"],
+  "permissions": ["doc.read", "doc.write"],
+  "contributes": {
+    "commands": [
+      { "id": "replace", "title": "Replace terms", "script": "scripts/replace.js" },
+      { "id": "find-next", "title": "Find next term", "script": "scripts/find-next.js" }
+    ],
+    "menus": {
+      "editor/slash": ["replace", "find-next"],
+      "mindmap/node": ["replace"],
+      "outline/node": ["replace"]
+    }
+  }
+}
