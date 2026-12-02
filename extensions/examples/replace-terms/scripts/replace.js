@@ -9,8 +9,9 @@ var FIRST_SEARCH_LIMIT = 48;
 var SEARCH_LIMIT_MIN_STEP = 16;
 var SEARCH_TARGET_MARGIN = 1.5;
 var RESERVED_SEARCH_ROUNDS = 2;
-var OVERLAP_CHECK_WORK_PER_ENTRY = 8;
-var MIN_OVERLAP_CHECK_WORK = 400;
+var MAX_CORRECT_TEXT_OVERLAP_CHECK_WORK = 15e4;
+var SPELLING_OVERLAP_CHECK_WORK_PER_ENTRY = 16;
+var MIN_SPELLING_OVERLAP_CHECK_WORK = 2e4;
 var ENTRY_SCAN_WORK = 2;
 var CHARACTERS_SCANNED_PER_WORK = 32;
 var WORD_WORK = 1;
@@ -126,7 +127,9 @@ function packEntries(entries, caseSensitive, wholeWord) {
   flush();
   return queries;
 }
+var ASCII_WORD_CHARACTER_CLASS = "A-Za-z0-9_";
 var WORD_CHARACTER_CLASSES = "\\p{Alphabetic}\\p{M}\\p{Nd}\\p{Pc}\\p{Join_Control}";
+var asciiNonWordCharacterPattern;
 var wordCharacterPattern;
 var nonWordBmpCharacterPattern;
 var nonWordAstralCharacterPattern;
@@ -136,7 +139,8 @@ function getWordCharacterPattern() {
 }
 function replaceNonWordCharactersWithSpaces(text) {
   if (/^[\x00-\x7f]*$/.test(text)) {
-    return text.replace(/[^A-Za-z0-9_ \n]/g, " ");
+    asciiNonWordCharacterPattern ??= new RegExp(`[^${ASCII_WORD_CHARACTER_CLASS} \\n]`, "g");
+    return text.replace(asciiNonWordCharacterPattern, " ");
   }
   nonWordBmpCharacterPattern ??= new RegExp(`[^${WORD_CHARACTER_CLASSES} \\n\\u{10000}-\\u{10FFFF}]`, "gu");
   nonWordAstralCharacterPattern ??= new RegExp(`[^${WORD_CHARACTER_CLASSES} \\n\\u{0}-\\u{FFFF}]`, "gu");
@@ -510,14 +514,15 @@ function buildQueries(terms, callsBesidesSearches, shieldReplacements) {
   const matchCase = buildEntriesOfCaseClass(terms, true, shieldReplacements);
   const ignoreCaseEdgeEntries = shieldReplacements ? buildEdgeReplacementEntries(terms, false) : [];
   const matchCaseEdgeEntries = shieldReplacements ? buildEdgeReplacementEntries(terms, true) : [];
-  const entryCount = [ignoreCase, matchCase].reduce((count, group) => count + group.spellingEntries.length + group.correctTextEntries.length, ignoreCaseEdgeEntries.length + matchCaseEdgeEntries.length);
-  const overlapCheckBudget = { workLeft: Math.max(MIN_OVERLAP_CHECK_WORK, OVERLAP_CHECK_WORK_PER_ENTRY * entryCount) };
-  const ignoreCaseCorrectText = packEntriesWithoutOverlap(ignoreCase.correctTextEntries, false, true, overlapCheckBudget);
-  const matchCaseCorrectText = packEntriesWithoutOverlap(matchCase.correctTextEntries, true, true, overlapCheckBudget);
-  const ignoreCaseEdgeQueries = packEntriesWithoutOverlap(ignoreCaseEdgeEntries, false, false, overlapCheckBudget);
-  const matchCaseEdgeQueries = packEntriesWithoutOverlap(matchCaseEdgeEntries, true, false, overlapCheckBudget);
-  const ignoreCaseSpellings = packEntriesWithoutOverlap(ignoreCase.spellingEntries, false, true, overlapCheckBudget);
-  const matchCaseSpellings = packEntriesWithoutOverlap(matchCase.spellingEntries, true, true, overlapCheckBudget);
+  const correctTextBudget = { workLeft: MAX_CORRECT_TEXT_OVERLAP_CHECK_WORK };
+  const ignoreCaseCorrectText = packEntriesWithoutOverlap(ignoreCase.correctTextEntries, false, true, correctTextBudget);
+  const matchCaseCorrectText = packEntriesWithoutOverlap(matchCase.correctTextEntries, true, true, correctTextBudget);
+  const ignoreCaseEdgeQueries = packEntriesWithoutOverlap(ignoreCaseEdgeEntries, false, false, correctTextBudget);
+  const matchCaseEdgeQueries = packEntriesWithoutOverlap(matchCaseEdgeEntries, true, false, correctTextBudget);
+  const spellingCount = ignoreCase.spellingEntries.length + matchCase.spellingEntries.length;
+  const spellingBudget = { workLeft: Math.max(MIN_SPELLING_OVERLAP_CHECK_WORK, SPELLING_OVERLAP_CHECK_WORK_PER_ENTRY * spellingCount) };
+  const ignoreCaseSpellings = packEntriesWithoutOverlap(ignoreCase.spellingEntries, false, true, spellingBudget);
+  const matchCaseSpellings = packEntriesWithoutOverlap(matchCase.spellingEntries, true, true, spellingBudget);
   const queries = [...ignoreCaseSpellings, ...ignoreCaseCorrectText, ...ignoreCaseEdgeQueries, ...matchCaseSpellings, ...matchCaseCorrectText, ...matchCaseEdgeQueries];
   const maxSearches = MAX_OPERATION_CALLS - callsBesidesSearches;
   if (queries.length > maxSearches) {
@@ -718,20 +723,17 @@ function resolveOverlaps(found) {
 }
 function isWordCharacterAt(text, index) {
   const code = text.charCodeAt(index);
-  if (code < 128) {
-    return code >= 48 && code <= 57 || code >= 65 && code <= 90 || code >= 97 && code <= 122 || code === 95;
-  }
-  return isWordCharacter(characterAt(text, index));
+  return code < 128 ? isAsciiWordCharacterCode(code) : isWordCharacter(characterAt(text, index));
+}
+function isAsciiWordCharacterCode(code) {
+  return code >= 48 && code <= 57 || code >= 65 && code <= 90 || code >= 97 && code <= 122 || code === 95;
 }
 function isWordCharacter(character) {
   if (character === void 0) {
     return false;
   }
   const code = character.charCodeAt(0);
-  if (code < 128) {
-    return code >= 48 && code <= 57 || code >= 65 && code <= 90 || code >= 97 && code <= 122 || code === 95;
-  }
-  return getWordCharacterPattern().test(character);
+  return code < 128 ? isAsciiWordCharacterCode(code) : getWordCharacterPattern().test(character);
 }
 function characterBefore(text, index) {
   if (index <= 0) {

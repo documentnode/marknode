@@ -73,8 +73,10 @@ export const MATCH_CONTEXT_UNITS = 40;
  * each row (two spellings and a replacement), the host being two orders of magnitude slower than Node: 0.33 s for the
  * shipped-shape 200 rows (400 spellings), 0.8 s for 600 rows, 1.3 to 1.4 s for 1200 rows of random words, 2.6 to 2.8 s for 2400
  * rows, which leaves 0.2 to 0.4 s of the deadline below for their searches. Keeping overlapping texts apart
- * (`OVERLAP_CHECK_WORK_PER_ENTRY`) costs about 0.03 ms for each entry of a dictionary in which no text holds the start
- * of another, and at most about 0.1 ms for each entry when many do (the work is cut off there).
+ * costs about 0.03 ms for each entry of a dictionary in which no text holds the start of another; correct text that holds
+ * the start of other correct text costs about 0.5 to 1.4 ms for each such row (600 chain rows `alphaN alphaN+1` take 0.5 s more:
+ * 0.96 s with the old cut-off, 1.44 s), and the spellings at most the 20,000 units (about 0.26 s) of `MIN_SPELLING_OVERLAP_CHECK_WORK`
+ * unless there are more than 1,250 of them.
  * No further search is started once this many milliseconds have passed since the command started (not since its first
  * search: reading the dictionary and building the queries count): the largest search (1000 matches) started just before
  * this limit still ends before 3.5 s, and what follows stays under 1 s. It applies to every search of the first round,
@@ -112,21 +114,26 @@ export const SEARCH_TARGET_MARGIN = 1.5;
 export const RESERVED_SEARCH_ROUNDS = 2;
 
 /**
- * The work that `buildQueries` may spend on keeping overlapping texts apart (`listOverlappingTexts`), over all its
- * queries, in units (the weights are below). Measured in the script host (QuickJS in a wasm interpreter, 3 to 30 µs for an
- * operation, about 10 µs for each array made), a unit costs 9 to 21 µs, about 13 µs, for every shape of dictionary tried.
- * The budget is `OVERLAP_CHECK_WORK_PER_ENTRY` for each entry of the dictionary, but at least `MIN_OVERLAP_CHECK_WORK`: about
- * 0.1 ms for each entry, against the 0.3 to 0.7 ms that building the queries costs for it anyway (1.1 to 1.5 ms for each
- * row). So the check adds at most about a third to the time to the first search whatever the texts hold, and nothing
- * measurable when no text holds the start of another (2 units for each entry). Measured against the build without the
- * check, the time to the first search is 1.0 to 1.5 times for every dictionary tried, among them 600 rows in which each
- * spelling holds the first word of the next one, 550 rows of which 400 begin with one word and 150 end with it, and texts of
- * 100 common words (see doc/testing/replace-terms-example.md). A dictionary that needs more is packed without the rule for
- * the texts not yet looked at, as `packEntries` does; the correct text is looked at first and the spellings last, because a
- * pair of correct texts missed changes correct text, and a pair of spellings missed only loses a change.
+ * The work that `buildQueries` may spend on keeping overlapping texts apart (`listOverlappingTexts`), in units (the
+ * weights are below). Measured in the script host (QuickJS in a wasm interpreter, 3 to 40 µs for an operation, about
+ * 10 µs for each array made), a unit costs 9 to 21 µs, about 13 µs, for every shape of dictionary tried.
+ * The correct text (the replacements, the spellings that are their row's replacement, and the replacements with a
+ * non-word edge) is looked at in full, and only this safety bound stops it: a pair of correct texts in one query changes
+ * correct text, so no realistic dictionary may reach the bound. A text costs 15 to 35 units (800 rows of phrases that
+ * share words, 10,000; 2,000 rows `Pro Xn` and `Xn Pro`, 65,000; 300 rows with replacements of 100 words drawn from 40
+ * common ones, 90,000), and replacements of hundreds of repeated words cost millions (249 replacements of `a a ... a`
+ * of 2 to 250 words, 14 million units, about 3 minutes in the script host), which is what the bound is for: it is
+ * 150,000 units, about 2 s.
+ * The spellings have a budget of their own, because a pair of spellings missed only loses a change:
+ * `SPELLING_OVERLAP_CHECK_WORK_PER_ENTRY` for each spelling, but at least `MIN_SPELLING_OVERLAP_CHECK_WORK` (about 0.26 s).
+ * It covers the 282 real product names tried (a few units), 100 rows of two to three words drawn from 30 words (10,000
+ * units) and a chain of 600 rows that each hold the first word of the next (20,000); 300 such rows from 30 words need
+ * 63,000 and are packed past the budget. A dictionary that needs more is packed without the rule for the texts not yet
+ * looked at, as `packEntries` does.
  */
-export const OVERLAP_CHECK_WORK_PER_ENTRY = 8;
-export const MIN_OVERLAP_CHECK_WORK = 400;
+export const MAX_CORRECT_TEXT_OVERLAP_CHECK_WORK = 150000;
+export const SPELLING_OVERLAP_CHECK_WORK_PER_ENTRY = 16;
+export const MIN_SPELLING_OVERLAP_CHECK_WORK = 20000;
 /** The units for each entry of the dictionary for the pass over all its texts that finds the words that begin a text and stand inside another (a few operations, each a few microseconds, on each text). */
 const ENTRY_SCAN_WORK = 2;
 /** A native scan of a text (a regular expression over it) takes about half a microsecond for each character: this many of them are a unit. */
@@ -293,6 +300,8 @@ function packEntries(entries: readonly QueryEntry[], caseSensitive: boolean, who
   return queries;
 }
 
+/** The ASCII word characters (a letter, a digit or `_`) as a regular expression class body; `isAsciiWordCharacterCode` tests the same set by code. */
+const ASCII_WORD_CHARACTER_CLASS = 'A-Za-z0-9_';
 /** The characters of a text that `isWordCharacter` knows as word characters, as the Unicode classes of its expression. */
 const WORD_CHARACTER_CLASSES = '\\p{Alphabetic}\\p{M}\\p{Nd}\\p{Pc}\\p{Join_Control}';
 
@@ -300,6 +309,7 @@ const WORD_CHARACTER_CLASSES = '\\p{Alphabetic}\\p{M}\\p{Nd}\\p{Pc}\\p{Join_Cont
  * The expressions are built when first needed: the script host compiles every expression literal with Unicode classes
  * (about 4 ms each) whenever it loads the script, and an ASCII dictionary needs none of them.
  */
+let asciiNonWordCharacterPattern: RegExp | undefined;
 let wordCharacterPattern: RegExp | undefined;
 let nonWordBmpCharacterPattern: RegExp | undefined;
 let nonWordAstralCharacterPattern: RegExp | undefined;
@@ -314,17 +324,21 @@ function getWordCharacterPattern(): RegExp {
  * `text` with every character that is no word character (`isWordCharacter`), space or newline turned into spaces, as
  * long as `text`: a character outside the BMP becomes two spaces and any other one space (in unicode mode a surrogate
  * pair is one character, so two expressions). An ASCII text takes one expression without Unicode classes.
+ * It agrees with `isWordCharacter` for every code point, checked in Node 24 and in the script host; both follow the host's
+ * Unicode tables, which are newer than the app's regex (about 4,700 code points assigned in Unicode 17 are word
+ * characters here and not yet for the app's `\b`: README, limit 5).
  */
 function replaceNonWordCharactersWithSpaces(text: string): string {
   if (/^[\x00-\x7f]*$/.test(text)) {
-    return text.replace(/[^A-Za-z0-9_ \n]/g, ' ');
+    asciiNonWordCharacterPattern ??= new RegExp(`[^${ASCII_WORD_CHARACTER_CLASS} \\n]`, 'g');
+    return text.replace(asciiNonWordCharacterPattern, ' ');
   }
   nonWordBmpCharacterPattern ??= new RegExp(`[^${WORD_CHARACTER_CLASSES} \\n\\u{10000}-\\u{10FFFF}]`, 'gu');
   nonWordAstralCharacterPattern ??= new RegExp(`[^${WORD_CHARACTER_CLASSES} \\n\\u{0}-\\u{FFFF}]`, 'gu');
   return text.replace(nonWordBmpCharacterPattern, ' ').replace(nonWordAstralCharacterPattern, '  ');
 }
 
-/** What is left of the work the overlap checks of all the queries of one dictionary may do (`OVERLAP_CHECK_WORK_PER_ENTRY`). */
+/** What is left of the work the overlap checks of the queries that share it may do (the correct text, or the spellings: see `MAX_CORRECT_TEXT_OVERLAP_CHECK_WORK`). */
 interface OverlapCheckBudget {
   workLeft: number;
 }
@@ -680,7 +694,7 @@ function recordOverlapsStartingAt(index: number, start: StartInText, boundaries:
  * occurrences consume each other (a limit in the README: no query can find both, and a spelling inside the lost one may be
  * proposed), and neither are two entries of one text (a spelling and its case variant of one row): where one matches the
  * other does too, and is dropped with it.
- * The work is bounded, because the script host is slow (an operation costs about 5 to 40 µs) and a dictionary can hold
+ * The work is bounded, because the script host is slow (an operation costs about 3 to 40 µs) and a dictionary can hold
  * millions of pairs: every word looked at, every entry looked at and every pair found takes units from
  * `overlapCheckBudget`, and with none left the texts not yet looked at have no overlaps (those found stand), so the
  * caller packs them as `packEntries` does. A whole-word text is looked at closely only where a word begins that is the
@@ -908,8 +922,8 @@ function buildEntriesOfCaseClass(terms: readonly Term[], caseSensitive: boolean,
  * the correct `Editor Pro`, and `Pro` is proposed beside it). So the correct text is searched in queries that hold no
  * spelling (a spelling of a row that is also its replacement, an identity row, is correct text and goes there), and in
  * every query no two texts that can overlap in a document share it (`packEntriesWithoutOverlap`), as far as the work
- * budget goes (`OVERLAP_CHECK_WORK_PER_ENTRY`, shared by all the queries of a dictionary: the correct text is looked at
- * first, then the replacements with a non-word edge, the spellings last).
+ * correct text is looked at in full (`MAX_CORRECT_TEXT_OVERLAP_CHECK_WORK` is a safety bound only), and the spellings as far as
+ * their own work budget goes (`SPELLING_OVERLAP_CHECK_WORK_PER_ENTRY`).
  * The queries, in this order, which also decides which row wins when two matches have one range (an ignore-case row wins
  * over a match-case row):
  * 1. the spellings of the ignore-case rows, except those that are their row's replacement up to case;
@@ -928,16 +942,17 @@ function buildQueries(terms: readonly Term[], callsBesidesSearches: number, shie
   const matchCase = buildEntriesOfCaseClass(terms, true, shieldReplacements);
   const ignoreCaseEdgeEntries = shieldReplacements ? buildEdgeReplacementEntries(terms, false) : [];
   const matchCaseEdgeEntries = shieldReplacements ? buildEdgeReplacementEntries(terms, true) : [];
-  // The groups are packed in the order of the budget, which is not the order of the queries: a pair of correct texts missed
-  // changes correct text, a pair of spellings missed only loses a change.
-  const entryCount = [ignoreCase, matchCase].reduce((count, group) => count + group.spellingEntries.length + group.correctTextEntries.length, ignoreCaseEdgeEntries.length + matchCaseEdgeEntries.length);
-  const overlapCheckBudget = { workLeft: Math.max(MIN_OVERLAP_CHECK_WORK, OVERLAP_CHECK_WORK_PER_ENTRY * entryCount) };
-  const ignoreCaseCorrectText = packEntriesWithoutOverlap(ignoreCase.correctTextEntries, false, true, overlapCheckBudget);
-  const matchCaseCorrectText = packEntriesWithoutOverlap(matchCase.correctTextEntries, true, true, overlapCheckBudget);
-  const ignoreCaseEdgeQueries = packEntriesWithoutOverlap(ignoreCaseEdgeEntries, false, false, overlapCheckBudget);
-  const matchCaseEdgeQueries = packEntriesWithoutOverlap(matchCaseEdgeEntries, true, false, overlapCheckBudget);
-  const ignoreCaseSpellings = packEntriesWithoutOverlap(ignoreCase.spellingEntries, false, true, overlapCheckBudget);
-  const matchCaseSpellings = packEntriesWithoutOverlap(matchCase.spellingEntries, true, true, overlapCheckBudget);
+  // The correct text and the spellings have budgets of their own: a pair of correct texts missed changes correct text,
+  // a pair of spellings missed only loses a change.
+  const correctTextBudget = { workLeft: MAX_CORRECT_TEXT_OVERLAP_CHECK_WORK };
+  const ignoreCaseCorrectText = packEntriesWithoutOverlap(ignoreCase.correctTextEntries, false, true, correctTextBudget);
+  const matchCaseCorrectText = packEntriesWithoutOverlap(matchCase.correctTextEntries, true, true, correctTextBudget);
+  const ignoreCaseEdgeQueries = packEntriesWithoutOverlap(ignoreCaseEdgeEntries, false, false, correctTextBudget);
+  const matchCaseEdgeQueries = packEntriesWithoutOverlap(matchCaseEdgeEntries, true, false, correctTextBudget);
+  const spellingCount = ignoreCase.spellingEntries.length + matchCase.spellingEntries.length;
+  const spellingBudget = { workLeft: Math.max(MIN_SPELLING_OVERLAP_CHECK_WORK, SPELLING_OVERLAP_CHECK_WORK_PER_ENTRY * spellingCount) };
+  const ignoreCaseSpellings = packEntriesWithoutOverlap(ignoreCase.spellingEntries, false, true, spellingBudget);
+  const matchCaseSpellings = packEntriesWithoutOverlap(matchCase.spellingEntries, true, true, spellingBudget);
   const queries = [...ignoreCaseSpellings, ...ignoreCaseCorrectText, ...ignoreCaseEdgeQueries, ...matchCaseSpellings, ...matchCaseCorrectText, ...matchCaseEdgeQueries];
   const maxSearches = MAX_OPERATION_CALLS - callsBesidesSearches;
   if (queries.length > maxSearches) {
@@ -1301,15 +1316,16 @@ function resolveOverlaps(found: readonly FoundMatch[]): FoundMatch[] {
 
 /**
  * True when the character that starts at `index` of `text` is a word character; false at the end of `text`. ASCII
- * without a regex (the script host is slow at one per character): letters, digits and `_`, as the Unicode classes of
- * `getWordCharacterPattern`.
+ * without a regex (the script host is slow at one per character); the rest as `isWordCharacter`.
  */
 function isWordCharacterAt(text: string, index: number): boolean {
   const code = text.charCodeAt(index);
-  if (code < 128) {
-    return (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 95;
-  }
-  return isWordCharacter(characterAt(text, index));
+  return code < 128 ? isAsciiWordCharacterCode(code) : isWordCharacter(characterAt(text, index));
+}
+
+/** True when the ASCII character with this code is a word character (`ASCII_WORD_CHARACTER_CLASS`). */
+function isAsciiWordCharacterCode(code: number): boolean {
+  return (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 95;
 }
 
 function isWordCharacter(character: string | undefined): boolean {
@@ -1317,10 +1333,7 @@ function isWordCharacter(character: string | undefined): boolean {
     return false;
   }
   const code = character.charCodeAt(0);
-  if (code < 128) {
-    return (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 95;
-  }
-  return getWordCharacterPattern().test(character);
+  return code < 128 ? isAsciiWordCharacterCode(code) : getWordCharacterPattern().test(character);
 }
 
 function characterBefore(text: string, index: number): string | undefined {

@@ -290,19 +290,21 @@ a dictionary after the user has reviewed each change, and selects the next term.
   connector of any script, as for the whole-word option), inside the other, ending inside it or beyond it
   (a text that only begins like another, `Docs` and `Docs Editor`, does not count: the longer one is
   tried first). A dictionary costs a query or two more for this, only where texts overlap: the shipped
-  three rows need four queries. The detection does a bounded amount of work, because the script host is
-  slow: about 8 units for each entry of the dictionary (at least 400), a unit being about 13 µs, which is
-  about 0.1 ms for each entry against the 0.3 to 0.7 ms that building its queries costs anyway
-  (`OVERLAP_CHECK_WORK_PER_ENTRY`). A dictionary in which no text holds the start of another needs about
-  a quarter of it, one pass over its texts and a native split and filter of the rest; texts that overlap cost more, and every
-  text that holds the start of another that the budget does not reach is packed without the rule,
-  query by query as it fills, and the limit below applies to it. The budget is shared by all the queries
-  and spent on the correct text first, then on the replacements with a non-word edge, and on the
-  spellings last, because a pair of correct texts missed changes correct text, and a pair of spellings
-  missed only loses a change.
+  three rows need four queries. The detection is exact, but the script host is slow, so it is bounded where nothing real reaches the bound.
+  The correct text, and the replacements with a non-word edge, are always looked at in full: about 15 to 35 units of work for
+  each replacement, a unit being about 13 µs, so about 0.1 s for 300 rows; only a safety bound of 150,000 units, about
+  2 s, stops it (`MAX_CORRECT_TEXT_OVERLAP_CHECK_WORK`), reached by dictionaries built to reach it, such as
+  replacements of hundreds of repeated words, and not by 800 rows of phrases that share words (10,000 units), 2,000
+  rows of `Pro Xn` and `Xn Pro` (65,000 units) or 300 rows of replacements of 100 words from 40 (90,000 units). The spellings have a budget of their own, because a lost spelling only
+  loses a change: 16 units for each spelling, at least 20,000 (`SPELLING_OVERLAP_CHECK_WORK_PER_ENTRY`,
+  `MIN_SPELLING_OVERLAP_CHECK_WORK`), about 0.26 s at least. It covers the 282 real Microsoft and Azure
+  product names tried (a few units of spelling work; their correct text costs 4,500), 100 rows of two to three words drawn from only 30 words (about 10,000 units) and
+  600 rows in which every spelling holds the start of the next (20,000 units); 300 rows drawn from only 30 words need about 63,000. A dictionary in which no text holds the start of another needs a few units for each text, one
+  pass over its texts and a native split and filter of the rest. The spellings that the budget does not reach are
+  packed without the rule, query by query as they fill, and limit (2) below applies to them.
   So `Node`, `NodeJS` and `node js` → `Node.js` leave the `Node.js` already in the
   document alone, and once the changes are accepted a run again proposes nothing unless a limit
-  below applies (overlaps beyond the work budget, a text that overlaps itself, a spelling of
+  below applies (spellings beyond the spelling budget, a text that overlaps itself, a spelling of
   another query inside correct text that is not shown to the search, a search that stopped early);
   Find next term does not search replacements, because a replacement is not a spelling. A spelling
   that two rows share (the same text, or in the
@@ -327,15 +329,16 @@ a dictionary after the user has reviewed each change, and selects the next term.
   in every run, and the line grow by a `Pro` each time. The check does not see a replacement longer than
   that context, and it can leave a change undone that one scan of the text would make (the last `Pro Pro`
   of a run of five after a correct `Pro Pro Pro`).
-  (2) The texts of a dictionary that the work budget above does not reach (the last spellings of one
-  where hundreds of texts hold the start of another, or where a few texts are very long) are packed
+  (2) The spellings that the spelling budget above does not reach (the last ones of a dictionary of more than a few hundred
+  spellings in which most hold the start of another, or of a few very long ones) are packed
   without the rule above, so a match dropped for overlapping a match of another query can hide the next
   match of its own query again: with the rows `Google Docs` → `GDocs` (ignore case), `Docs Editor` → `DE` and
-  `Editor Pro` → `EP` (match case), listed after 600 match-case rows `alphaN alphaN+1` → `RN` that use up
+  `Editor Pro` → `EP` (match case), listed after 1,500 match-case rows `alphaN alphaN+1` → `RN` that use up
   the budget, on `Open Google Docs Editor Pro.`, the match-case query finds `Docs
   Editor` (dropped: it starts inside `Google Docs`) and has consumed the `Editor` that `Editor Pro`
-  needs, so only `Google Docs` is proposed, and the next run proposes `Editor Pro`; for correct text,
-  a spelling inside it is no longer shielded and can be changed. One regex over all rows would not do
+  needs, so only `Google Docs` is proposed, and the next run proposes `Editor Pro`. The correct text
+  is not affected unless it reaches the safety bound above (hundreds of replacements that each hold
+  hundreds of repeated words): then a spelling inside it is no longer shielded and can be changed. One regex over all rows would not do
   this, but it would not fit 1 KiB. (3) Where two correct texts, or a replacement and a spelling of
   another row, overlap, the earlier match wins, as in one scan of the text: with `the google` →
   `The Google`, `gd` → `Google Docs` and `docs` → `documents` on `see the Google Docs`, `the Google` is
@@ -346,6 +349,13 @@ a dictionary after the user has reviewed each change, and selects the next term.
   terms reads on with a second pass where it can; Find next term has none and works only among the first
   1,000 matches of each query, so it says so ("Found no term after the selection among the 555 terms the
   search could read before a query reached its limit of 1000 matches") where it used to select the term.
+  (5) The script host and the app's `find` do not share a Unicode version: the host's regular expressions
+  (QuickJS) count about 4,700 newly assigned code points (the Unicode 17 letters and marks, such as `U+088F`,
+  `U+11DB0` or the CJK ideographs of Extension J from `U+323B0`) as word characters that the app's `\b` (Rust `regex`) does not know yet. The split of the texts into words,
+  which decides what can overlap, follows the host (it agrees with the host's own word test for every code point, checked
+  in Node and in the real host), so a text that begins or ends with one of those code points, or sits against one, can be
+  kept apart or packed together wrongly until the app's tables catch up. Only dictionaries and
+  documents that use those scripts can see it.
 - **Small searches first, larger ones only where needed.** Returning a match costs time: in the
   script host each match carried from `find` to the script costs about 0.3 to 0.5 ms (more with
   more capture groups per query), and a run may use 5 s of script time, with the time waiting for

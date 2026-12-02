@@ -72,7 +72,7 @@ Exercises: `scripts/replace.js`, `scripts/find-next.js`, `data/terms.md`.
    Expected: `find` never errors; Replace terms offers MarkNode/GitHub/email (code fence and `E-MAIL` untouched), one `replaceText`;
    a target limits to its section; Find next term moves, wraps, and toasts "No terms found"; a table-less dictionary throws
    "The dictionary data/terms.md has no table with Find and Replace with columns"; 1200 matches review 1000 with the note;
-   400 spellings take under 20 `find` calls; 1,500 wrong spellings take two runs (1,000 then 500) and a third finds nothing; `Google Docs` correct text keeps `Docs` from being proposed inside it, also when the second pass runs; on `Open Google Docs Editor Pro.` the dictionaries of the overlap shapes (an identity row for `Google Docs` with a Match case `yes` row `Docs Editor` and `Pro` → `Editor Pro`, and the same with `gdocs` → `Google Docs`, and with `EdPro` and `pro` → `PRO`) propose nothing, and `mark node; node editor; editor pro max; pro max` on `Use mark node editor pro max.` gives `Use Mark Node EPM.`. The same shapes with letters beyond ASCII behave as their ASCII analogue (the texts are split into words with the Unicode word characters of the whole-word rule, not ASCII only): `the big` → `The Big`, `oldbig` → `Big Élan`, `Pro` → `Élan Pro` on `Read the Big élan pro now.` gives `Read The Big Élan Pro now.` and nothing more on a second run; the Cyrillic `это большой` → `этот большой`, `старбол` → `Большой Офис`, `офиспро` → `Офис Про`, `Про` → `Профессионал` leaves the `Про` inside `Офис Про`; `Docs Handbuch` → `DH`, `hü` → `Handbuch Über`, `ün` → `Über Node`, `node` → `Node.js` on `Docs Handbuch Über Node` gives `DH Über Node`; a Match case `yes` identity row `Docs` → `Docs` is correct text in a query apart from the spellings; one `.net` → `.NET` row beside 250 `visual toolN` rows and 260 overlapping correct texts does not change the `A7` of `Now see A5 A6 A7 ok.`; `Pro` → `Pro Max` (Match case `yes`) over 1,500 lines of `Pro Max here` makes 4 `find` calls (the first-pass `(Pro)` query is not searched a third time in the second pass).
+   400 spellings take under 20 `find` calls; 1,500 wrong spellings take two runs (1,000 then 500) and a third finds nothing; `Google Docs` correct text keeps `Docs` from being proposed inside it, also when the second pass runs; on `Open Google Docs Editor Pro.` the dictionaries of the overlap shapes (an identity row for `Google Docs` with a Match case `yes` row `Docs Editor` and `Pro` → `Editor Pro`, and the same with `gdocs` → `Google Docs`, and with `EdPro` and `pro` → `PRO`) propose nothing, and `mark node; node editor; editor pro max; pro max` on `Use mark node editor pro max.` gives `Use Mark Node EPM.`. The same holds behind many rows: 72 real Microsoft and Azure product names with one lower-case spelling each, and `explorer` → `File Explorer`, leave `Open Microsoft Azure Storage Explorer to browse blobs.` and `Install Microsoft Azure DevOps Server today.` unchanged (the real script host and `find` engine give the same), as do the same four `mark node` rows after 40, 80 or 140 multi-word rows and a `.net` → `.NET` row. The same shapes with letters beyond ASCII behave as their ASCII analogue (the texts are split into words with the Unicode word characters of the whole-word rule, not ASCII only): `the big` → `The Big`, `oldbig` → `Big Élan`, `Pro` → `Élan Pro` on `Read the Big élan pro now.` gives `Read The Big Élan Pro now.` and nothing more on a second run; the Cyrillic `это большой` → `этот большой`, `старбол` → `Большой Офис`, `офиспро` → `Офис Про`, `Про` → `Профессионал` leaves the `Про` inside `Офис Про`; `Docs Handbuch` → `DH`, `hü` → `Handbuch Über`, `ün` → `Über Node`, `node` → `Node.js` on `Docs Handbuch Über Node` gives `DH Über Node`; a Match case `yes` identity row `Docs` → `Docs` is correct text in a query apart from the spellings; one `.net` → `.NET` row beside 250 `visual toolN` rows and 260 overlapping correct texts does not change the `A7` of `Now see A5 A6 A7 ok.`; `Pro` → `Pro Max` (Match case `yes`) over 1,500 lines of `Pro Max here` makes 4 `find` calls (the first-pass `(Pro)` query is not searched a third time in the second pass).
 
 ### 4b. Timing of large documents in the real script host
 
@@ -103,34 +103,34 @@ Exercises: `scripts/replace.js`, `scripts/find-next.js`, `src/terms.ts` (`search
 
    | Dictionary | `find` calls | Before (5516022) | Before (bed0b4f) | Before (002e07b) | Before (03ec009) | Now |
    | --- | --- | --- | --- | --- | --- | --- |
-   | 200 rows, shipped shape (400 spellings) | 11 | 0.63 s | 1.07 s | 0.31 s | 0.33 s | 0.33 s |
-   | 300 rows `microsoft product N; msproductN` | 12 | 0.73 s | 2.09 s | 0.41 s | 0.43 s | 0.43 s |
-   | 400 rows, the same | 16 | 0.97 s | stopped early (3 s deadline) | 0.54 s | 0.54 s | 0.55 s |
-   | 600 rows, the same | 24 (23 before) | 1.44 s | `limit-time` | 0.79 s | 0.79 s | 0.79 s |
-   | 600 rows of random words starting with `s` (two spellings each) | 25 (24 before) | 1.24 s | stopped early | 0.70 s | 0.70 s | 0.71 s |
-   | 1200 rows of random words (2,400 spellings) | 44 | stopped early | stopped early | 1.35 s | 1.31 s | 1.32 s |
-   | 2400 rows of random words (4,800 spellings) | 87 | `limit-time` | `limit-time` | 2.68 s | 2.56 s | 2.60 s |
-   | 100 rows `alphaN alphaN+1; betaN betaN+1` (every spelling holds the first word of the next) | 7 (8 before) | | | 0.17 s | 0.26 s | 0.21 s |
-   | 250 rows, the same | 15 (16 before) | | | 0.35 s | 0.55 s | 0.42 s |
-   | 600 rows, the same (beyond the work budget: the rest packed as it fills) | 38 | | | 0.79 s | 0.93 s | 0.93 s |
+   | 200 rows, shipped shape (400 spellings) | 11 | 0.63 s | 1.07 s | 0.31 s | 0.33 s | 0.34 s |
+   | 300 rows `microsoft product N; msproductN` | 12 | 0.73 s | 2.09 s | 0.41 s | 0.43 s | 0.44 s |
+   | 400 rows, the same | 16 | 0.97 s | stopped early (3 s deadline) | 0.54 s | 0.54 s | 0.57 s |
+   | 600 rows, the same | 24 (23 before) | 1.44 s | `limit-time` | 0.79 s | 0.79 s | 0.81 s |
+   | 600 rows of random words starting with `s` (two spellings each) | 25 (24 before) | 1.24 s | stopped early | 0.70 s | 0.70 s | 0.73 s |
+   | 1200 rows of random words (2,400 spellings) | 44 | stopped early | stopped early | 1.35 s | 1.31 s | 1.37 s |
+   | 2400 rows of random words (4,800 spellings) | 87 | `limit-time` | `limit-time` | 2.68 s | 2.56 s | 2.69 s |
+   | 100 rows `alphaN alphaN+1; betaN betaN+1` (every spelling holds the first word of the next) | 8 (7 before) | | | 0.17 s | 0.26 s | 0.34 s |
+   | 250 rows, the same | 16 (15 before) | | | 0.35 s | 0.55 s | 0.77 s |
+   | 600 rows, the same (the replacements are correct text, looked at in full) | 39 (38 before) | | | 0.79 s | 0.93 s | 1.44 s |
 
-   The last three rows are the worst case of keeping overlapping texts apart (`OVERLAP_CHECK_WORK_PER_ENTRY`, 8 units of about 13 µs for each entry of the dictionary, at least `MIN_OVERLAP_CHECK_WORK`): about 0.1 ms for each entry at most, and a query more for each chain; a dictionary in which no text holds the start of another costs about 0.03 ms for each entry (a pass over its texts and a native split), none at all when every text is one word. The columns of the 5516022 and bed0b4f builds are from earlier runs; those of 002e07b, 03ec009 and now are the same dictionaries on the same idle machine, back to back (the best of two runs each).
+   The last three rows are the worst case of keeping overlapping texts apart: each replacement holds the first word of the next, and the correct text is looked at in full (`MAX_CORRECT_TEXT_OVERLAP_CHECK_WORK` is only a safety bound, 150,000 units of about 13 µs, about 2 s), at about 33 units for each row, so 0.13 s more for 100 rows, 0.34 s for 250 and 0.49 s for 600 (measured, 0.5 to 1.4 ms for each row, the extra queries included), and a query more for each chain; the spellings have a work budget of their own (`SPELLING_OVERLAP_CHECK_WORK_PER_ENTRY`, 16 units for each spelling, at least `MIN_SPELLING_OVERLAP_CHECK_WORK`, 20,000 units, about 0.26 s). A dictionary in which no text holds the start of another costs about 0.03 ms for each entry (a pass over its texts and a native split), none at all when every text is one word. The columns of the 5516022 and bed0b4f builds are from earlier runs; those of 002e07b, 03ec009 and now are the same dictionaries on the same idle machine (the best of three runs each; 91468e8, which cut the correct text off at 400 units or 8 for each entry and so let correct texts that overlap share a query, took 0.21 s, 0.43 s and 0.96 s on the three chains, and 0.34, 0.44, 0.56, 0.80, 0.74, 1.36 and 2.66 s on the others).
 
    The pair-heavy dictionaries of the review of 03ec009, as `rows_*.json` tables (time to the first `find`, the best of two runs; Replace terms / Find next term; 03ec009 was over the 3 s start deadline or killed at the 5 s limit where a cell says `limit`):
 
    | Dictionary | 002e07b | 03ec009 | Now |
    | --- | --- | --- | --- |
-   | 400 `pro Xn` rows and 150 `Xn pro` rows | 0.59 / 0.34 s | `limit` | 0.71 / 0.52 s |
-   | 600 + 200 rows, the same shape | 0.84 / 0.48 s | `limit` | 1.01 / 0.74 s |
-   | 1,500 + 499 rows with no word in common | 1.53 / 0.74 s | 1.44 / 0.80 s | 1.47 / 0.81 s |
-   | 1,500 + 499 rows, a word in common | 1.53 / 0.75 s | `limit` | 1.99 / 1.15 s |
-   | 30 clauses of 100 common words and 120 phrases | 0.19 / 0.12 s | `limit` | 0.25 / 0.18 s |
-   | 10 clauses of 150 common words and 120 phrases | 0.16 / 0.10 s | 2.66 / 2.61 s | 0.21 / 0.15 s |
-   | 30 clauses of 40 words and a `.net` row | 0.08 / 0.06 s | 0.76 / 0.73 s | 0.11 / 0.09 s |
-   | one spelling of 340 times `a0` | 0.05 / 0.04 s | 1.53 / 1.53 s | 0.08 / 0.07 s |
-   | five spellings of 500 times a letter | 0.06 / 0.05 s | `limit` | 0.11 / 0.10 s |
+   | 400 `pro Xn` rows and 150 `Xn pro` rows | 0.59 / 0.34 s | `limit` | 0.74 / 0.53 s |
+   | 600 + 200 rows, the same shape | 0.84 / 0.48 s | `limit` | 1.02 / 0.75 s |
+   | 1,500 + 499 rows with no word in common | 1.53 / 0.74 s | 1.44 / 0.80 s | 1.49 / 0.81 s |
+   | 1,500 + 499 rows, a word in common | 1.53 / 0.75 s | `limit` | 2.04 / 1.33 s |
+   | 30 clauses of 100 common words and 120 phrases | 0.19 / 0.12 s | `limit` | 0.44 / 0.37 s |
+   | 10 clauses of 150 common words and 120 phrases | 0.16 / 0.10 s | 2.66 / 2.61 s | 0.40 / 0.35 s |
+   | 30 clauses of 40 words and a `.net` row | 0.08 / 0.06 s | 0.76 / 0.73 s | 0.19 / 0.17 s |
+   | one spelling of 340 times `a0` | 0.05 / 0.04 s | 1.53 / 1.53 s | 0.09 / 0.07 s |
+   | five spellings of 500 times a letter | 0.06 / 0.05 s | `limit` | 0.13 / 0.11 s |
 
-   No dictionary is `limit` now. The time to the first `find` is 0.96 to 1.3 times that of 002e07b for Replace terms and 1.09 to 1.54 times for Find next term (which has only spellings to build its queries from, so the check is a larger part of its time) for every dictionary of 0.2 s or more, and at most 0.46 s more (the 1,500 + 499 rows with a word in common); the dictionaries of 0.04 to 0.1 s take 0.02 to 0.05 s more, 0.015 s of it the larger script (46 KB against 29 KB) being compiled by the host. The check stops where its work budget does: with 8 units for each entry, a dictionary in which most texts hold the start of another has the last of them packed as the queries fill (limit 2 in the README).
+   No dictionary is `limit` now, and every one of the 34 tried (these, the table above, and `review/r10adv`'s 282 real Microsoft and Azure names, 0.39 s to the first `find` for Replace terms and 0.25 s for Find next term, and 73 of them, 0.15 s) reaches its first `find`, the slowest in 2.7 s (2400 random rows, as with 002e07b). Against 002e07b the time to the first `find` of every dictionary of 0.2 s or more is 0.97 to 2.2 times for Replace terms and 1.0 to 2.1 times for Find next term, and at most 0.65 s more (Replace terms, the 600 chain rows: 0.79 to 1.44 s) and 0.58 s more (Find next term, the 1,500 + 499 rows with a word in common: 0.75 to 1.33 s); the dictionaries of 0.04 to 0.2 s take 0.03 to 0.25 s more (the clause dictionaries use up the 20,000 units of the spelling budget, about 0.26 s). The correct text is looked at in full, so the time grows with the number of replacements that hold the start of another (0.5 to 1.4 ms for each chain row measured); the spellings stop at their budget (16 units for each spelling, at least 20,000): a dictionary in which most spellings hold the start of another, past a few hundred of them, has the last of them packed as the queries fill (limit 2 in the README).
 
    Every dictionary up to 2400 rows reaches its first `find`, and none ends in `limit-time`. The 2400 rows leave only 0.2 to 0.4 s of the 3 s start deadline, so in a large document the run stops
    before it has searched every query and the toast says so; a dictionary of 1200 rows (1.3 s) is searched in full.

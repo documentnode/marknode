@@ -2130,15 +2130,75 @@ const chainRows = (count, matchCase = 'no') => Array.from({ length: count }, (_,
 const hasQueryWithBoth = (queries, first, second) => queries.some(([, query]) => query.includes(`(${first})`) && query.includes(`(${second})`));
 
 test('spellings that overlap by a word share no query, up to the work budget; the texts beyond it are packed as they fill', async () => {
-  // 12 rows: 11 spellings hold the first word of the next one (`alpha3 alpha4` holds `alpha4`), well within the work budget (at least `MIN_OVERLAP_CHECK_WORK`).
+  // 12 rows: 11 spellings hold the first word of the next one (`alpha3 alpha4` holds `alpha4`), well within the work budget (far under `MIN_SPELLING_OVERLAP_CHECK_WORK`).
   const small = await replaceQueriesOf(chainRows(12));
   assert.ok(small.length > 2, 'the chain needs more than the 2 queries its size alone would');
   assert.ok(!hasQueryWithBoth(small, 'alpha3 alpha4', 'alpha4 alpha5'));
   assert.ok(!hasQueryWithBoth(small, 'alpha9 alpha10', 'alpha10 alpha11'));
-  // 600 rows: the work budget (`OVERLAP_CHECK_WORK_PER_ENTRY` for each entry) covers the first part of the chain, in dictionary order, and not the rest.
-  const big = await replaceQueriesOf(chainRows(600));
+  // 600 rows cost about 20,000 units of the check (a spelling is a start of the next one: about 33 units for each), so they are looked at whole: 600 rows are well within what a spelling dictionary of ordinary spellings needs.
+  const whole = await replaceQueriesOf(chainRows(600));
+  assert.ok(!hasQueryWithBoth(whole, 'alpha11 alpha12', 'alpha12 alpha13'));
+  assert.ok(!hasQueryWithBoth(whole, 'alpha590 alpha591', 'alpha591 alpha592'));
+  // 1500 rows cost about 50,000 units: the spelling budget (`MIN_SPELLING_OVERLAP_CHECK_WORK` or `SPELLING_OVERLAP_CHECK_WORK_PER_ENTRY` for each spelling) covers the first part of the chain, in dictionary order, and not the rest.
+  const big = await replaceQueriesOf(chainRows(1500));
   assert.ok(!hasQueryWithBoth(big, 'alpha11 alpha12', 'alpha12 alpha13'));
-  assert.ok(hasQueryWithBoth(big, 'alpha590 alpha591', 'alpha591 alpha592'));
+  assert.ok(hasQueryWithBoth(big, 'alpha1490 alpha1491', 'alpha1491 alpha1492'));
+});
+
+/** Real Microsoft and Azure product names, many of which hold the start of another (`Microsoft Azure`, `Azure Storage`, `Storage Explorer`). */
+const MICROSOFT_PRODUCT_NAMES = [
+  'Microsoft Teams', 'Microsoft Office', 'Microsoft Azure', 'Microsoft Edge',
+  'Microsoft Word', 'Microsoft Excel', 'Microsoft Outlook', 'Microsoft Intune',
+  'Microsoft Entra', 'Microsoft Defender', 'Microsoft Purview', 'Microsoft Sentinel',
+  'Microsoft Fabric', 'Microsoft Dynamics', 'Microsoft Copilot', 'Microsoft Store',
+  'Microsoft Loop', 'Microsoft Planner', 'Microsoft Visio', 'Microsoft Project',
+  'Teams Rooms', 'Teams Phone', 'Teams Premium', 'Office Online',
+  'Office Scripts', 'Azure DevOps', 'Azure Functions', 'Azure Monitor',
+  'Azure Storage', 'Azure Cosmos DB', 'Azure Kubernetes Service', 'Azure Active Directory',
+  'Azure Data Factory', 'Azure Synapse', 'Azure Arc', 'Azure Policy',
+  'Azure Firewall', 'Azure Front Door', 'Azure Bastion', 'Azure Backup',
+  'Azure Files', 'Azure Blob Storage', 'Azure Key Vault', 'Azure Logic Apps',
+  'Azure App Service', 'Azure Static Web Apps', 'Azure Machine Learning', 'Azure OpenAI',
+  'Azure Container Apps', 'Azure Virtual Desktop', 'DevOps Server', 'Storage Explorer',
+  'Edge DevTools', 'Word Online', 'Excel Online', 'Outlook Mobile',
+  'Intune Suite', 'Entra ID', 'Defender XDR', 'Purview Audit',
+  'Dynamics 365', 'Copilot Studio', 'Store Kit', 'Loop Components',
+  'Planner Premium', 'Project Online', 'Visio Viewer', 'Data Factory',
+  'Key Vault', 'Logic Apps', 'App Service', 'Front Door',
+];
+
+test('correct texts that overlap are never packed together, however many there are: 72 real product names beside `explorer`', async () => {
+  // Each name has one lower-case spelling, so the replacement is the correct text of its row. `Microsoft Azure`, `Azure Storage` and `Storage Explorer` hold each other's starts, and so do dozens of other names; in one query the match of `Microsoft Azure` would consume `Azure`, and `Explorer` would be proposed as `File Explorer` inside the correct `Storage Explorer`.
+  const rows = [...MICROSOFT_PRODUCT_NAMES.map((name) => [name.toLowerCase(), name]), ['explorer', 'File Explorer']];
+  const lines = ['Open Microsoft Azure Storage Explorer to browse blobs.', 'Open Storage Explorer to browse blobs.', 'Install Microsoft Azure DevOps Server today.', 'Open explorer to browse files.'];
+  assert.deepEqual(await proposalsOf(rows, lines), [['File Explorer', 'explorer']]);
+  const queries = await replaceQueriesOf(rows);
+  assert.ok(!hasQueryWithBoth(queries, 'Microsoft Azure', 'Azure Storage'));
+  assert.ok(!hasQueryWithBoth(queries, 'Azure Storage', 'Storage Explorer'));
+});
+
+test('correct texts that overlap stay apart behind many pairs: 10 `Microsoft ProductN` and `ProductN Online` pairs, then `Docs Editor`, `Editor Pro Node`, `Pro Node` and `Node`', async () => {
+  const pairs = Array.from({ length: 10 }, (_, index) => [[`ms${index}`, `Microsoft Product${index}`], [`po${index}`, `Product${index} Online`]]).flat();
+  const rows = [...pairs, ['Docs Editor', 'DE'], ['epn', 'Editor Pro Node'], ['pn', 'Pro Node'], ['Node', 'NODEX']];
+  assert.deepEqual(await proposalsOf(rows, ['Docs Editor Pro Node']), [['DE', 'Docs Editor']]);
+});
+
+for (const fillerCount of [40, 80, 140]) {
+  test(`a replacement with a non-word edge beside correct texts that overlap, behind ${fillerCount} multi-word spellings: \`.NET\`, \`mark node\`, \`node editor\`, \`editor pro max\``, async () => {
+    // Fewer than 150 texts: no prefilter for the non-word start is built, and the texts are looked at one by one; the correct texts are all looked at whatever the spellings cost.
+    const fillers = Array.from({ length: fillerCount }, (_, index) => [`visual studio code tool ${index} x`, `VisualTool${index}`]);
+    const rows = [['.net', '.NET'], ...fillers, ['mark node', 'Mark Node'], ['node editor', 'NodeEditor'], ['editor pro max', 'EPM'], ['pro max', 'ProMax']];
+    assert.deepEqual(await proposalsOf(rows, ['Use mark node editor pro max.']), [['Mark Node', 'mark node'], ['EPM', 'editor pro max']]);
+  });
+}
+
+test('letters outside the BMP split the texts into words at the right offsets: `Editor 𝒜ro Node` and `𝒜ro Node` beside `Docs Editor`', async () => {
+  // `𝒜` (U+1D49C) is a letter of two code units. With the split off by one unit for each, or the letter not a word character, `Node` is found beside the correct `Editor 𝒜ro Node`.
+  const rows = [['Docs Editor', 'DE'], ['ep', 'Editor 𝒜ro Node'], ['pn', '𝒜ro Node'], ['Node', 'NODEX']];
+  assert.deepEqual(await proposalsOf(rows, ['Docs Editor 𝒜ro Node']), [['DE', 'Docs Editor']]);
+  // `😀` is no word character: `Editor😀Pro Node` holds `Pro Node` after a non-word character of two units.
+  const emojiRows = [['Docs Editor', 'DE'], ['ep', 'Editor😀Pro Node'], ['pn', 'Pro Node'], ['Node', 'NODEX']];
+  assert.deepEqual(await proposalsOf(emojiRows, ['Docs Editor😀Pro Node']), [['DE', 'Docs Editor']]);
 });
 
 /** The changes one run of Replace terms proposes over `lines`: [replacement, matched text]. The document is not edited. */
@@ -2230,23 +2290,23 @@ test('replacements with a non-word edge: a text that ends in a word character is
   assert.ok(apart.some(([, query]) => query.includes('\\ba\\.')) && !hasQueryWithBoth(apart, '\\#a\\.\\-b!', '\\ba\\.'), apart.join('  '));
 });
 
-test('one spelling that begins with a punctuation character does not spend the work budget of the texts that cannot begin with it', async () => {
-  // `.net` makes the spellings that hold a `.` candidates, and none of the 300 six-word spellings holds one: they are not walked, and the work budget is left for the four rows after them,
+test('one spelling that begins with a punctuation character does not spend the spelling work budget of the texts that cannot begin with it', async () => {
+  // `.net` makes the spellings that hold a `.` candidates, and none of the 300 six-word spellings holds one: they are not walked, and the spelling work budget is left for the four rows after them,
   // whose `node editor` is dropped inside `mark node` and must not consume the `editor` of the `editor pro max` after it.
   const filler = Array.from({ length: 300 }, (_, index) => [`visual studio code tool ${index} x`, `VisualTool${index}`]);
   const rows = [['.net', '.NET'], ...filler, ['mark node', 'Mark Node'], ['node editor', 'NodeEditor'], ['editor pro max', 'EPM'], ['pro max', 'ProMax']];
   assert.deepEqual(await proposalsOf(rows, ['Use mark node editor pro max.']), [['Mark Node', 'mark node'], ['EPM', 'editor pro max']]);
 });
 
-test('the correct text is looked at for overlaps before the spellings: a long chain of spellings does not use up the budget of correct texts that overlap', async () => {
+test('the spelling budget does not touch the correct text: a long chain of spellings does not cut the check of correct texts that overlap', async () => {
   // `Editor Pro Node` and `Pro Node` (the replacements of `epn` and `pn`) must be in queries apart, or the dropped `Editor Pro Node` (it starts inside the kept `Docs Editor`) has consumed `Pro Node`, and `Node` is changed.
-  const rows = [...chainRows(600), ['Docs Editor', 'DE'], ['epn', 'Editor Pro Node'], ['pn', 'Pro Node'], ['Node', 'NODEX']];
+  const rows = [...chainRows(1500), ['Docs Editor', 'DE'], ['epn', 'Editor Pro Node'], ['pn', 'Pro Node'], ['Node', 'NODEX']];
   assert.deepEqual(await proposalsOf(rows, ['Docs Editor Pro Node']), [['DE', 'Docs Editor']]);
 });
 
 test('the work of looking for overlaps is bounded: the texts a dictionary can hold the start of are tried a bounded number of times', async () => {
-  // 300 texts `pro x<i>` and 300 texts `y<j> pro x<j>`: each of the second kind holds a different rest (`pro x<j>`) that every one of the first kind could begin with. Without the work budget the search makes
-  // about 21,500 `startsWith` calls before the first search; with it about 1,800 (a call is about 5 to 30 µs in the script host).
+  // 300 texts `pro x<i>` and 300 texts `y<j> pro x<j>`: each of the second kind holds a different rest (`pro x<j>`) that every one of the first kind could begin with. Without the spelling work budget the search makes
+  // about 21,500 `startsWith` calls before the first search; with it about 5,300 (a call is about 3 to 40 µs in the script host).
   const rows = [
     ...Array.from({ length: 300 }, (_, index) => [`pro x${index}`, `Item${index}`]),
     ...Array.from({ length: 300 }, (_, index) => [`y${index} pro x${index}`, `Y${index}`]),
@@ -2271,14 +2331,6 @@ test('the work of looking for overlaps is bounded: the texts a dictionary can ho
   }
   assert.ok(log.queries.length > 0);
   assert.ok(callsBeforeFirstSearch < 10000, `${callsBeforeFirstSearch} startsWith calls before the first search`);
-});
-
-test('a dictionary of a few very long texts is not scanned for overlaps: scanning counts as work', async () => {
-  // 24 one-word spellings of 900 characters are 21,600 characters to scan (32 to a unit), more than the budget of a dictionary of 52 entries (at least `MIN_OVERLAP_CHECK_WORK`), so the two spellings that overlap in it are packed as they fill.
-  const filler = Array.from({ length: 24 }, (_, index) => [String.fromCharCode(97 + index).repeat(900), `F${index}`]);
-  const queries = await replaceQueriesOf([...filler, ['mark node', 'Mark Node X'], ['node editor', 'NE']]);
-  assert.ok(hasQueryWithBoth(queries, 'mark node', 'node editor'));
-  assert.ok(!hasQueryWithBoth(await replaceQueriesOf([['mark node', 'Mark Node X'], ['node editor', 'NE']]), 'mark node', 'node editor'));
 });
 
 test('a spelling of many repeated words is looked up once, not once for each word', async () => {
@@ -2351,8 +2403,8 @@ test('limit (README): a text that overlaps itself consumes its own next occurren
 });
 
 test('limit (README): where the work budget runs out, a dropped spelling hides the next one of its query again', async () => {
-  // 600 match-case spellings that each hold the first word of the next use up the budget of that class before the three rows after them are looked at: they are packed as they fill.
-  const rows = [...chainRows(600, 'yes'), ['Google Docs', 'GDocs'], ['Docs Editor', 'DE', 'yes'], ['Editor Pro', 'EP', 'yes']];
+  // 1500 match-case spellings that each hold the first word of the next use up the spelling budget before the three rows after them are looked at: they are packed as they fill.
+  const rows = [...chainRows(1500, 'yes'), ['Google Docs', 'GDocs'], ['Docs Editor', 'DE', 'yes'], ['Editor Pro', 'EP', 'yes']];
   const lines = ['Open Google Docs Editor Pro.'];
   const { context, log } = createFakeContext({ text: '', lines, termsMarkdown: dictionary(rows) });
   await replaceTerms(context);
@@ -2362,7 +2414,7 @@ test('limit (README): where the work budget runs out, a dropped spelling hides t
   await replaceTerms(second.context);
   assert.deepEqual(second.log.reviews[0].items.map((item) => item.replacement), ['EP']);
   // The same three rows first in the dictionary are looked at before the chain, and nothing is hidden: both are proposed at once.
-  const first = createFakeContext({ text: '', lines: ['Open Google Docs Editor Pro.'], termsMarkdown: dictionary([...rows.slice(600), ...rows.slice(0, 600)]) });
+  const first = createFakeContext({ text: '', lines: ['Open Google Docs Editor Pro.'], termsMarkdown: dictionary([...rows.slice(1500), ...rows.slice(0, 1500)]) });
   await replaceTerms(first.context);
   assert.deepEqual(first.log.reviews[0].items.map((item) => item.replacement), ['GDocs', 'EP']);
 });
