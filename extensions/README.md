@@ -270,9 +270,10 @@ a dictionary after the user has reviewed each change, and selects the next term.
   searches every row's replacement as correct text: for a Match case `no` row as an implicit
   spelling in the ignore-case queries (so a case variant such as `node.js` is matched whole and
   proposed as `Node.js` instead of being searched for `node`), for a Match case `yes` row as an
-  exact entry in a query of its own. The correct text is in queries with no spelling in them, and no two
-  texts that can overlap in a document share a query (`packEntriesWithoutOverlap`), whether correct text or
-  spellings, because a match that is dropped for overlapping an earlier match of another query still
+  exact entry. All the correct text, which includes a spelling that is its own row's replacement (an
+  identity row such as `Docs` → `Docs`, or `Marknode` for `MarkNode` without Match case), is in queries
+  apart from the spellings, and no two texts that can overlap in a document share a query
+  (`packEntriesWithoutOverlap`), whether correct text or spellings, because a match that is dropped for overlapping an earlier match of another query still
   consumes text in its own query, and it must not take the start of anything else. With `Google Docs`
   → `GDocs` (match case), `docs editor` → `DE` and `pro` → `Editor Pro`, the `docs editor` of `Open
   Google Docs editor pro.` is dropped inside `Google Docs` and would take the `editor` that the implicit
@@ -285,16 +286,23 @@ a dictionary after the user has reviewed each change, and selects the next term.
   `mark node`, `node editor`, `editor pro max` and `pro max` on `Use mark node editor pro max.` give
   `Use Mark Node EPM.`, as one scan of the text would, where `node editor`, dropped inside the correct
   `mark node`, would have taken the `editor` of `editor pro max`. Whether texts can overlap is decided on
-  the texts alone: one starts, at a word boundary, inside the other, ending inside it or beyond it
+  the texts alone: one starts, at a word boundary (a word character is a letter, mark, digit or
+  connector of any script, as for the whole-word option), inside the other, ending inside it or beyond it
   (a text that only begins like another, `Docs` and `Docs Editor`, does not count: the longer one is
   tried first). A dictionary costs a query or two more for this, only where texts overlap: the shipped
-  three rows need four queries. The detection is cheap for a dictionary in which few texts hold the
-  start of another (the script host is slow, about 0.4 ms for each text that does), so it looks at no
-  more than 500 such texts in all (`MAX_TEXTS_CHECKED_FOR_OVERLAP`); a dictionary with more is packed
-  without the rule, query by query as it fills, and the limit below applies to it.
+  three rows need four queries. The detection does a bounded amount of work, because the script host is
+  slow: about 8 units for each entry of the dictionary (at least 400), a unit being about 13 µs, which is
+  about 0.1 ms for each entry against the 0.3 to 0.7 ms that building its queries costs anyway
+  (`OVERLAP_CHECK_WORK_PER_ENTRY`). A dictionary in which no text holds the start of another needs about
+  a quarter of it, one pass over its texts and a native split and filter of the rest; texts that overlap cost more, and every
+  text that holds the start of another that the budget does not reach is packed without the rule,
+  query by query as it fills, and the limit below applies to it. The budget is shared by all the queries
+  and spent on the correct text first, then on the replacements with a non-word edge, and on the
+  spellings last, because a pair of correct texts missed changes correct text, and a pair of spellings
+  missed only loses a change.
   So `Node`, `NodeJS` and `node js` → `Node.js` leave the `Node.js` already in the
   document alone, and once the changes are accepted a run again proposes nothing unless a limit
-  below applies (more than 500 texts that can overlap, a text that overlaps itself, a spelling of
+  below applies (overlaps beyond the work budget, a text that overlaps itself, a spelling of
   another query inside correct text that is not shown to the search, a search that stopped early);
   Find next term does not search replacements, because a replacement is not a spelling. A spelling
   that two rows share (the same text, or in the
@@ -319,18 +327,20 @@ a dictionary after the user has reviewed each change, and selects the next term.
   in every run, and the line grow by a `Pro` each time. The check does not see a replacement longer than
   that context, and it can leave a change undone that one scan of the text would make (the last `Pro Pro`
   of a run of five after a correct `Pro Pro Pro`).
-  (2) A dictionary with more than 500 texts that can hold the start of another is packed without the
-  rule above, so a match dropped for overlapping a match of another query can hide the next match of
-  its own query again: with the rows `Google Docs` → `GDocs` (ignore case), `Docs Editor` → `DE` and
-  `Editor Pro` → `EP` (match case) on `Open Google Docs Editor Pro.`, the match-case query finds `Docs
+  (2) The texts of a dictionary that the work budget above does not reach (the last spellings of one
+  where hundreds of texts hold the start of another, or where a few texts are very long) are packed
+  without the rule above, so a match dropped for overlapping a match of another query can hide the next
+  match of its own query again: with the rows `Google Docs` → `GDocs` (ignore case), `Docs Editor` → `DE` and
+  `Editor Pro` → `EP` (match case), listed after 600 match-case rows `alphaN alphaN+1` → `RN` that use up
+  the budget, on `Open Google Docs Editor Pro.`, the match-case query finds `Docs
   Editor` (dropped: it starts inside `Google Docs`) and has consumed the `Editor` that `Editor Pro`
   needs, so only `Google Docs` is proposed, and the next run proposes `Editor Pro`; for correct text,
   a spelling inside it is no longer shielded and can be changed. One regex over all rows would not do
   this, but it would not fit 1 KiB. (3) Where two correct texts, or a replacement and a spelling of
   another row, overlap, the earlier match wins, as in one scan of the text: with `the google` →
-  `The Google` and `docs` → `Google Docs` on `see the Google Docs`, `the Google` is the earlier match,
-  so the `Google Docs` that starts inside it is dropped and `docs` becomes `Google Docs` beside it
-  (`see The Google Google Docs`). (4) A spelling kept apart from a longer text that holds it (`Hub` and
+  `The Google`, `gd` → `Google Docs` and `docs` → `documents` on `see the Google Docs`, `the Google` is
+  the earlier match, so the correct `Google Docs` that starts inside it is dropped and shields nothing,
+  and `docs` becomes `documents` (`see The Google documents`). (4) A spelling kept apart from a longer text that holds it (`Hub` and
   `Docs Hub Hub`) returns its matches inside that text too, which are dropped afterwards, so in a dense
   document its query can reach the limit of 1,000 matches earlier than if the two shared a query. Replace
   terms reads on with a second pass where it can; Find next term has none and works only among the first

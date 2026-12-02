@@ -8,7 +8,17 @@ var FIRST_SEARCH_LIMIT = 48;
 var SEARCH_LIMIT_MIN_STEP = 16;
 var SEARCH_TARGET_MARGIN = 1.5;
 var RESERVED_SEARCH_ROUNDS = 2;
-var MAX_TEXTS_CHECKED_FOR_OVERLAP = 500;
+var OVERLAP_CHECK_WORK_PER_ENTRY = 8;
+var MIN_OVERLAP_CHECK_WORK = 400;
+var ENTRY_SCAN_WORK = 2;
+var CHARACTERS_SCANNED_PER_WORK = 32;
+var WORD_WORK = 1;
+var WALK_WORK = 4;
+var START_WORK = 8;
+var PROBE_WORK = 3;
+var LINK_WORK = 4;
+var MAX_WORDS_IN_HIT_PATTERN = 24;
+var MIN_TEXTS_FOR_PATTERNS = 150;
 var MISSING_TABLE_MESSAGE = "The dictionary data/terms.md has no table with Find and Replace with columns";
 function findColumnKey(row, columnName) {
   return Object.keys(row).find((header) => header.trim().toLowerCase() === columnName.toLowerCase());
@@ -92,147 +102,283 @@ function buildEdgeReplacementEntries(terms, caseSensitive) {
   }
   return entries;
 }
-var NOT_ASCII_WORD_OR_SPACE = /[^A-Za-z0-9_ \n]/g;
-function listOverlappingTexts(foldedTexts, wholeWord, overlapCheckBudget) {
-  const overlappingIndexes = [];
-  const link = (first, second) => {
-    if (first !== second && foldedTexts[first] !== foldedTexts[second]) {
-      (overlappingIndexes[first] ??= []).push(second);
-      (overlappingIndexes[second] ??= []).push(first);
-    }
-  };
-  const candidates = [];
-  const listExactBoundaries = (index) => {
-    const starts = [];
-    const ends = [];
-    let offset = 0;
-    let previousIsWord = false;
-    for (const character of foldedTexts[index]) {
-      const isWord = isWordCharacter(character);
-      if (offset > 0) {
-        const isBoundary = isWord !== previousIsWord;
-        if (isBoundary || !wholeWord && !isWord) {
-          starts.push({ offset, firstWordLength: 0 });
-        }
-        if (isBoundary || !wholeWord && !previousIsWord) {
-          ends.push(offset);
-        }
-      }
-      previousIsWord = isWord;
-      offset += character.length;
-    }
-    if (starts.length > 0) {
-      candidates.push({ index, starts, ends });
-    }
-  };
-  const lines = wholeWord ? foldedTexts.join("\n").replace(NOT_ASCII_WORD_OR_SPACE, " ").split("\n") : [];
-  const firstWordLengths = [];
-  const isSplitIntoWords = wholeWord && lines.length === foldedTexts.length;
-  if (!isSplitIntoWords) {
-    foldedTexts.forEach((text, index) => listExactBoundaries(index));
-  } else {
-    const firstWords = /* @__PURE__ */ new Set();
-    const wordsByIndex = [];
-    lines.forEach((line, index) => {
-      const space = line.indexOf(" ");
-      if (space < 0) {
-        firstWords.add(line);
-        firstWordLengths[index] = line.length;
-      } else {
-        const words = line.split(" ");
-        firstWords.add(words[0]);
-        firstWordLengths[index] = space;
-        wordsByIndex[index] = words;
-      }
-    });
-    const startsAfterNonWord = firstWords.has("");
-    wordsByIndex.forEach((words, index) => {
-      let hasWordThatBeginsText = startsAfterNonWord;
-      for (let wordIndex = 1; wordIndex < words.length && !hasWordThatBeginsText; wordIndex++) {
-        hasWordThatBeginsText = firstWords.has(words[wordIndex]);
-      }
-      if (!hasWordThatBeginsText) {
-        return;
-      }
-      const starts = [];
-      const ends = [];
-      let offset = 0;
-      for (const word of words) {
-        if (word.length > 0) {
-          if (offset > 0) {
-            ends.push(offset);
-            if (firstWords.has(word)) {
-              starts.push({ offset, firstWordLength: word.length });
-            }
-          }
-          ends.push(offset + word.length);
-          if (startsAfterNonWord && offset + word.length < lines[index].length) {
-            starts.push({ offset: offset + word.length, firstWordLength: 0 });
-          }
-        }
-        offset += word.length + 1;
-      }
-      if (starts.length > 0) {
-        candidates.push({ index, starts, ends });
-      }
-    });
-  }
-  if (candidates.length === 0 || candidates.length > overlapCheckBudget.textsLeft) {
-    return overlappingIndexes;
-  }
-  overlapCheckBudget.textsLeft -= candidates.length;
-  const sortKeyOf = (text, firstWordLength) => isSplitIntoWords ? `${text.slice(0, firstWordLength)}\0${text.slice(firstWordLength)}` : text;
-  const indexesByKey = /* @__PURE__ */ new Map();
-  const indexesByText = /* @__PURE__ */ new Map();
-  const addIndex = (indexesByString, string, index) => {
-    const indexes = indexesByString.get(string);
-    if (indexes === void 0) {
-      indexesByString.set(string, [index]);
-    } else {
-      indexes.push(index);
-    }
-  };
-  foldedTexts.forEach((text, index) => {
-    addIndex(indexesByKey, sortKeyOf(text, firstWordLengths[index]), index);
-    addIndex(indexesByText, text, index);
-  });
-  const sortedKeys = [...indexesByKey.keys()].sort();
-  const longestTextLength = foldedTexts.reduce((longest, text) => Math.max(longest, text.length), 0);
-  for (const { index, starts, ends } of candidates) {
-    const text = foldedTexts[index];
-    const endsWithWordCharacter = isWordCharacter(characterBefore(text, text.length));
-    for (const { offset: start, firstWordLength } of starts) {
-      const tail = text.slice(start);
-      const tailKey = sortKeyOf(tail, firstWordLength);
-      let low = 0;
-      let high = sortedKeys.length;
-      while (low < high) {
-        const middle = low + high >> 1;
-        if (sortedKeys[middle] < tailKey) {
-          low = middle + 1;
-        } else {
-          high = middle;
-        }
-      }
-      for (let position = low; position < sortedKeys.length && sortedKeys[position].startsWith(tailKey); position++) {
-        for (const other of indexesByKey.get(sortedKeys[position])) {
-          const continuesWithWord = foldedTexts[other].length > tail.length && isWordCharacter(characterAt(foldedTexts[other], tail.length));
-          if (!(endsWithWordCharacter && continuesWithWord)) {
-            link(index, other);
-          }
-        }
-      }
-      for (const end of ends) {
-        if (end > start && end - start <= longestTextLength) {
-          indexesByText.get(text.slice(start, end))?.forEach((other) => link(index, other));
-        }
-      }
-    }
-  }
-  return overlappingIndexes;
+var WORD_CHARACTER_CLASSES = "\\p{Alphabetic}\\p{M}\\p{Nd}\\p{Pc}\\p{Join_Control}";
+var wordCharacterPattern;
+var nonWordBmpCharacterPattern;
+var nonWordAstralCharacterPattern;
+function getWordCharacterPattern() {
+  wordCharacterPattern ??= new RegExp(`[${WORD_CHARACTER_CLASSES}]`, "u");
+  return wordCharacterPattern;
 }
-function packEntriesWithoutOverlap(entries, caseSensitive, wholeWord, overlapCheckBudget) {
-  const overlappingIndexes = listOverlappingTexts(entries.map(({ foldedSpelling }) => foldedSpelling), wholeWord, overlapCheckBudget);
+function replaceNonWordCharactersWithSpaces(text) {
+  if (/^[\x00-\x7f]*$/.test(text)) {
+    return text.replace(/[^A-Za-z0-9_ \n]/g, " ");
+  }
+  nonWordBmpCharacterPattern ??= new RegExp(`[^${WORD_CHARACTER_CLASSES} \\n\\u{10000}-\\u{10FFFF}]`, "gu");
+  nonWordAstralCharacterPattern ??= new RegExp(`[^${WORD_CHARACTER_CLASSES} \\n\\u{0}-\\u{FFFF}]`, "gu");
+  return text.replace(nonWordBmpCharacterPattern, " ").replace(nonWordAstralCharacterPattern, "  ");
+}
+function listStartOffsetsInside(text, wholeWord) {
+  const offsets = [];
+  let offset = 0;
+  let previousIsWord = false;
+  for (const character of text) {
+    const isWord = isWordCharacter(character);
+    if (offset > 0 && (isWord !== previousIsWord || !wholeWord && !isWord)) {
+      offsets.push(offset);
+    }
+    previousIsWord = isWord;
+    offset += character.length;
+  }
+  return offsets;
+}
+function canTextEndAt(text, end, wholeWord) {
+  if (end >= text.length) {
+    return true;
+  }
+  const isWordBefore = isWordCharacter(characterBefore(text, end));
+  return isWordBefore !== isWordCharacterAt(text, end) || !wholeWord && !isWordBefore;
+}
+function splitIntoWordLines(wordText, textCount) {
+  const lines = wordText.split("\n");
+  return lines.length === textCount ? lines : null;
+}
+function createCharacterClassPattern(characters) {
+  return characters.length === 0 ? null : new RegExp(`[${characters.map((character) => character.replace(/[\\\]^-]/g, "\\$&")).join("")}]`, "u");
+}
+function findWordsBeginningAndInsideTexts(lines) {
+  const firstWords = /* @__PURE__ */ new Set();
+  const partsAfterFirstWord = [];
+  let hasNonWordStart = false;
+  for (const line of lines) {
+    const space = line.indexOf(" ");
+    firstWords.add(space < 0 ? line : line.slice(0, space));
+    if (space >= 0) {
+      partsAfterFirstWord.push(line.slice(space + 1));
+      hasNonWordStart = hasNonWordStart || space === 0;
+    }
+  }
+  firstWords.delete("");
+  const wordsAfterFirstWord = partsAfterFirstWord.join(" ").split(" ");
+  return { words: [...new Set(wordsAfterFirstWord.filter(firstWords.has, firstWords))], hasNonWordStart };
+}
+function groupEntriesByStart(foldedTexts, lines, hitWords) {
+  const entriesByKey = /* @__PURE__ */ new Map();
+  const entriesThatMayHoldStarts = [];
+  const nonWordStartCharacters = [];
+  for (let index = 0; index < foldedTexts.length; index++) {
+    if (lines === null) {
+      entriesThatMayHoldStarts.push(index);
+      continue;
+    }
+    const line = lines[index];
+    const space = line.indexOf(" ");
+    const key = space < 0 ? line : space > 0 ? line.slice(0, space) : characterAt(foldedTexts[index], 0);
+    if (space >= 0) {
+      entriesThatMayHoldStarts.push(index);
+    }
+    if (space === 0 && !nonWordStartCharacters.includes(key)) {
+      nonWordStartCharacters.push(key);
+    }
+    const entries = entriesByKey.get(key);
+    if (entries === void 0) {
+      entriesByKey.set(key, [index]);
+    } else {
+      entries.push(index);
+    }
+  }
+  const hasPatterns = entriesThatMayHoldStarts.length >= MIN_TEXTS_FOR_PATTERNS;
+  return {
+    entriesByKey,
+    entriesThatMayHoldStarts,
+    hasNonWordStart: nonWordStartCharacters.length > 0,
+    nonWordStartPattern: hasPatterns ? createCharacterClassPattern(nonWordStartCharacters) : null,
+    hitWordPattern: hasPatterns && hitWords.length > 0 && hitWords.length <= MAX_WORDS_IN_HIT_PATTERN ? new RegExp(` (?:${hitWords.join("|")})(?= |$)`) : null
+  };
+}
+function addStartIfAnotherTextBeginsThere(starts, firstEndIndex, offset, entriesThere, index) {
+  if (entriesThere !== void 0 && (entriesThere.length > 1 || entriesThere[0] !== index)) {
+    starts.push({ offset, entriesThere, firstEndIndex });
+  }
+}
+function findWordPlaces(index, text, line, entriesByStart, overlapCheckBudget) {
+  const { entriesByKey, hasNonWordStart, nonWordStartPattern, hitWordPattern } = entriesByStart;
+  const mayHoldNonWordStart = hasNonWordStart && (nonWordStartPattern === null || nonWordStartPattern.test(text));
+  overlapCheckBudget.workLeft -= 1;
+  if (hitWordPattern !== null && !hitWordPattern.test(line.slice(line.indexOf(" "))) && !mayHoldNonWordStart) {
+    return null;
+  }
+  const words = line.split(" ");
+  overlapCheckBudget.workLeft -= WORD_WORK * words.length;
+  if (!hasWordThatBeginsAnotherText(index, words, entriesByKey) && !mayHoldNonWordStart) {
+    return null;
+  }
+  overlapCheckBudget.workLeft -= WALK_WORK * words.length;
+  return walkWords(index, text, words, entriesByStart);
+}
+function hasWordThatBeginsAnotherText(index, words, entriesByKey) {
+  const wordsThatBeginTexts = words.filter(entriesByKey.has, entriesByKey);
+  return wordsThatBeginTexts.length > (words[0] === "" ? 0 : 1) && [...new Set(wordsThatBeginTexts)].some((word) => {
+    const entriesThere = entriesByKey.get(word);
+    return entriesThere.length > 1 || entriesThere[0] !== index;
+  });
+}
+function walkWords(index, text, words, { entriesByKey, hasNonWordStart }) {
+  const starts = [];
+  const boundaries = [];
+  let offset = 0;
+  for (const word of words) {
+    if (word.length > 0) {
+      const end = offset + word.length;
+      if (offset > 0) {
+        boundaries.push(offset);
+        addStartIfAnotherTextBeginsThere(starts, boundaries.length, offset, entriesByKey.get(word), index);
+      }
+      boundaries.push(end);
+      if (hasNonWordStart && end < text.length) {
+        addStartIfAnotherTextBeginsThere(starts, boundaries.length, end, entriesByKey.get(characterAt(text, end)), index);
+      }
+    }
+    offset += word.length + 1;
+  }
+  if (boundaries[boundaries.length - 1] !== text.length) {
+    boundaries.push(text.length);
+  }
+  return { starts, boundaries };
+}
+function linkEntries(search, first, second) {
+  const { foldedTexts, conflicts, lastLinkedFrom } = search;
+  if (lastLinkedFrom[second] === first || foldedTexts[first] === foldedTexts[second]) {
+    return;
+  }
+  lastLinkedFrom[second] = first;
+  search.overlapCheckBudget.workLeft -= LINK_WORK;
+  conflicts.hasOverlaps = true;
+  (conflicts.overlappingIndexes[first] ??= []).push(second);
+  (conflicts.overlappingIndexes[second] ??= []).push(first);
+}
+function getEntriesByText(search) {
+  if (search.entriesByText === null) {
+    const entriesByText = /* @__PURE__ */ new Map();
+    search.foldedTexts.forEach((text, index) => {
+      const entries = entriesByText.get(text);
+      if (entries === void 0) {
+        entriesByText.set(text, [index]);
+      } else {
+        entries.push(index);
+      }
+    });
+    search.entriesByText = entriesByText;
+  }
+  return search.entriesByText;
+}
+function listEntriesWithinRest(index, start, boundaries, search) {
+  const { foldedTexts, overlapCheckBudget } = search;
+  const text = foldedTexts[index];
+  const { offset, entriesThere } = start;
+  if (boundaries !== null && entriesThere.length > boundaries.length - start.firstEndIndex) {
+    const found = [];
+    overlapCheckBudget.workLeft -= PROBE_WORK * (boundaries.length - start.firstEndIndex);
+    for (let boundaryIndex = start.firstEndIndex; boundaryIndex < boundaries.length; boundaryIndex++) {
+      found.push(...getEntriesByText(search).get(text.slice(offset, boundaries[boundaryIndex])) ?? []);
+    }
+    return found;
+  }
+  overlapCheckBudget.workLeft -= PROBE_WORK * entriesThere.length;
+  const restLength = text.length - offset;
+  return entriesThere.filter((other) => foldedTexts[other].length <= restLength && text.startsWith(foldedTexts[other], offset) && canTextEndAt(text, offset + foldedTexts[other].length, search.wholeWord));
+}
+function findExtendingSides(rest, entriesThere, search) {
+  const known = search.extendingSidesByRest.get(rest);
+  if (known !== void 0) {
+    return known;
+  }
+  const { foldedTexts, conflicts } = search;
+  search.overlapCheckBudget.workLeft -= PROBE_WORK * entriesThere.length;
+  const endsWithWordCharacter = isWordCharacter(characterBefore(rest, rest.length));
+  const extendingIndexes = entriesThere.filter((other) => {
+    const otherText = foldedTexts[other];
+    return otherText.length > rest.length && otherText.startsWith(rest) && !(endsWithWordCharacter && isWordCharacterAt(otherText, rest.length));
+  });
+  let sides = null;
+  if (extendingIndexes.length > 0) {
+    sides = { owners: { indexes: [], queryIndexes: [], hasMemberInQuery: [] }, extending: { indexes: extendingIndexes, queryIndexes: [], hasMemberInQuery: [] } };
+    for (const other of extendingIndexes) {
+      (conflicts.ownSides[other] ??= []).push(sides.extending);
+      (conflicts.facingSides[other] ??= []).push(sides.owners);
+    }
+  }
+  search.extendingSidesByRest.set(rest, sides);
+  return sides;
+}
+function recordOverlapsStartingAt(index, start, boundaries, search) {
+  const { conflicts, overlapCheckBudget } = search;
+  overlapCheckBudget.workLeft -= START_WORK;
+  for (const other of listEntriesWithinRest(index, start, boundaries, search)) {
+    linkEntries(search, index, other);
+  }
+  const sides = findExtendingSides(search.foldedTexts[index].slice(start.offset), start.entriesThere, search);
+  if (sides !== null) {
+    overlapCheckBudget.workLeft -= LINK_WORK;
+    conflicts.hasOverlaps = true;
+    sides.owners.indexes.push(index);
+    (conflicts.ownSides[index] ??= []).push(sides.owners);
+    (conflicts.facingSides[index] ??= []).push(sides.extending);
+  }
+}
+function listOverlappingTexts(foldedTexts, wholeWord, overlapCheckBudget) {
+  const conflicts = { hasOverlaps: false, overlappingIndexes: [], ownSides: [], facingSides: [] };
+  const joinedTexts = foldedTexts.join("\n");
+  overlapCheckBudget.workLeft -= Math.ceil(joinedTexts.length / CHARACTERS_SCANNED_PER_WORK);
+  const wordText = wholeWord && overlapCheckBudget.workLeft > 0 ? replaceNonWordCharactersWithSpaces(joinedTexts) : null;
+  if (overlapCheckBudget.workLeft <= 0 || wordText !== null && !wordText.includes(" ")) {
+    return conflicts;
+  }
+  overlapCheckBudget.workLeft -= ENTRY_SCAN_WORK * foldedTexts.length;
+  const lines = wordText === null ? null : splitIntoWordLines(wordText, foldedTexts.length);
+  const wordsInside = lines === null ? null : findWordsBeginningAndInsideTexts(lines);
+  if (wordsInside !== null && wordsInside.words.length === 0 && !wordsInside.hasNonWordStart) {
+    return conflicts;
+  }
+  overlapCheckBudget.workLeft -= foldedTexts.length;
+  const entriesByStart = groupEntriesByStart(foldedTexts, lines, wordsInside?.words ?? []);
+  const allEntries = lines === null ? entriesByStart.entriesThatMayHoldStarts : [];
+  const search = { foldedTexts, wholeWord, conflicts, overlapCheckBudget, extendingSidesByRest: /* @__PURE__ */ new Map(), lastLinkedFrom: [], entriesByText: null };
+  for (const index of entriesByStart.entriesThatMayHoldStarts) {
+    if (overlapCheckBudget.workLeft <= 0) {
+      break;
+    }
+    const places = lines === null ? { starts: listStartOffsetsInside(foldedTexts[index], wholeWord).map((offset) => ({ offset, entriesThere: allEntries, firstEndIndex: 0 })), boundaries: null } : findWordPlaces(index, foldedTexts[index], lines[index], entriesByStart, overlapCheckBudget);
+    for (const start of places?.starts ?? []) {
+      if (overlapCheckBudget.workLeft <= 0) {
+        break;
+      }
+      recordOverlapsStartingAt(index, start, places?.boundaries ?? null, search);
+    }
+  }
+  return conflicts;
+}
+function listBlockedQueries(overlapping, facingSides, queryIndexByEntry) {
+  const isBlocked = [];
+  for (const other of overlapping) {
+    if (queryIndexByEntry[other] !== void 0) {
+      isBlocked[queryIndexByEntry[other]] = true;
+    }
+  }
+  for (const side of facingSides) {
+    for (const queryIndex of side.queryIndexes) {
+      isBlocked[queryIndex] = true;
+    }
+  }
+  return isBlocked;
+}
+function addQueryToSide(side, queryIndex) {
+  if (side.hasMemberInQuery[queryIndex] !== true) {
+    side.hasMemberInQuery[queryIndex] = true;
+    side.queryIndexes.push(queryIndex);
+  }
+}
+function listEntryIndexesLongestFirst(entries) {
   const indexesByPlainBytes = [];
   entries.forEach(({ plainBytes }, index) => {
     (indexesByPlainBytes[plainBytes] ??= []).push(index);
@@ -243,24 +389,25 @@ function packEntriesWithoutOverlap(entries, caseSensitive, wholeWord, overlapChe
       order.push(index);
     }
   }
+  return order;
+}
+function packEntriesWithoutOverlap(entries, caseSensitive, wholeWord, overlapCheckBudget) {
+  const conflicts = listOverlappingTexts(entries.map(({ foldedSpelling }) => foldedSpelling), wholeWord, overlapCheckBudget);
+  const order = listEntryIndexesLongestFirst(entries);
   const queryEntries = [];
   const queryBytes = [];
   const queryIndexByEntry = [];
   const fits = (queryIndex, groupBytes) => queryBytes[queryIndex] + 1 + groupBytes <= MAX_QUERY_BYTES;
   for (const index of order) {
     const { groupBytes } = entries[index];
-    const overlapping = overlappingIndexes[index];
+    const overlapping = conflicts.hasOverlaps ? conflicts.overlappingIndexes[index] : void 0;
+    const facingSides = conflicts.hasOverlaps ? conflicts.facingSides[index] : void 0;
     let queryIndex = -1;
-    if (overlapping === void 0) {
+    if (overlapping === void 0 && facingSides === void 0) {
       const lastQueryIndex = queryEntries.length - 1;
       queryIndex = lastQueryIndex >= 0 && fits(lastQueryIndex, groupBytes) ? lastQueryIndex : -1;
     } else {
-      const isBlocked = [];
-      for (const other of overlapping) {
-        if (queryIndexByEntry[other] !== void 0) {
-          isBlocked[queryIndexByEntry[other]] = true;
-        }
-      }
+      const isBlocked = listBlockedQueries(overlapping ?? [], facingSides ?? [], queryIndexByEntry);
       for (let candidate = 0; candidate < queryEntries.length && queryIndex < 0; candidate++) {
         queryIndex = isBlocked[candidate] !== true && fits(candidate, groupBytes) ? candidate : -1;
       }
@@ -274,6 +421,9 @@ function packEntriesWithoutOverlap(entries, caseSensitive, wholeWord, overlapChe
       queryBytes[queryIndex] += 1 + groupBytes;
     }
     queryIndexByEntry[index] = queryIndex;
+    for (const side of (conflicts.hasOverlaps ? conflicts.ownSides[index] : void 0) ?? []) {
+      addQueryToSide(side, queryIndex);
+    }
   }
   return queryEntries.map((queryGroup) => ({ query: queryGroup.map(({ group }) => group).join("|"), caseSensitive, wholeWord, entries: queryGroup }));
 }
@@ -283,7 +433,7 @@ function buildEntriesOfCaseClass(terms, caseSensitive, shieldReplacements) {
   const firstTermByKey = /* @__PURE__ */ new Map();
   const spellingsSeen = /* @__PURE__ */ new Set();
   const coveredReplacementKeys = /* @__PURE__ */ new Set();
-  const isSpellingOfReplacement = (term, spelling) => shieldReplacements && !caseSensitive && !hasNonWordEdge(term.replacement) && isEqualUpToCase(spelling, term.replacement);
+  const isSpellingOfReplacement = (term, spelling) => shieldReplacements && !hasNonWordEdge(term.replacement) && (caseSensitive ? spelling === term.replacement : isEqualUpToCase(spelling, term.replacement));
   const rowsWithoutImplicitSpelling = /* @__PURE__ */ new Set();
   const addSpelling = (term, spelling) => {
     const key = caseSensitive ? spelling : spelling.toLowerCase();
@@ -336,15 +486,15 @@ function buildQueries(terms, callsBesidesSearches, shieldReplacements) {
   const matchCase = buildEntriesOfCaseClass(terms, true, shieldReplacements);
   const ignoreCaseEdgeEntries = shieldReplacements ? buildEdgeReplacementEntries(terms, false) : [];
   const matchCaseEdgeEntries = shieldReplacements ? buildEdgeReplacementEntries(terms, true) : [];
-  const overlapCheckBudget = { textsLeft: MAX_TEXTS_CHECKED_FOR_OVERLAP };
-  const queries = [
-    ...packEntriesWithoutOverlap(ignoreCase.spellingEntries, false, true, overlapCheckBudget),
-    ...packEntriesWithoutOverlap(ignoreCase.correctTextEntries, false, true, overlapCheckBudget),
-    ...packEntriesWithoutOverlap(ignoreCaseEdgeEntries, false, false, overlapCheckBudget),
-    ...packEntriesWithoutOverlap(matchCase.spellingEntries, true, true, overlapCheckBudget),
-    ...packEntriesWithoutOverlap(matchCase.correctTextEntries, true, true, overlapCheckBudget),
-    ...packEntriesWithoutOverlap(matchCaseEdgeEntries, true, false, overlapCheckBudget)
-  ];
+  const entryCount = [ignoreCase, matchCase].reduce((count, group) => count + group.spellingEntries.length + group.correctTextEntries.length, ignoreCaseEdgeEntries.length + matchCaseEdgeEntries.length);
+  const overlapCheckBudget = { workLeft: Math.max(MIN_OVERLAP_CHECK_WORK, OVERLAP_CHECK_WORK_PER_ENTRY * entryCount) };
+  const ignoreCaseCorrectText = packEntriesWithoutOverlap(ignoreCase.correctTextEntries, false, true, overlapCheckBudget);
+  const matchCaseCorrectText = packEntriesWithoutOverlap(matchCase.correctTextEntries, true, true, overlapCheckBudget);
+  const ignoreCaseEdgeQueries = packEntriesWithoutOverlap(ignoreCaseEdgeEntries, false, false, overlapCheckBudget);
+  const matchCaseEdgeQueries = packEntriesWithoutOverlap(matchCaseEdgeEntries, true, false, overlapCheckBudget);
+  const ignoreCaseSpellings = packEntriesWithoutOverlap(ignoreCase.spellingEntries, false, true, overlapCheckBudget);
+  const matchCaseSpellings = packEntriesWithoutOverlap(matchCase.spellingEntries, true, true, overlapCheckBudget);
+  const queries = [...ignoreCaseSpellings, ...ignoreCaseCorrectText, ...ignoreCaseEdgeQueries, ...matchCaseSpellings, ...matchCaseCorrectText, ...matchCaseEdgeQueries];
   const maxSearches = MAX_OPERATION_CALLS - callsBesidesSearches;
   if (queries.length > maxSearches) {
     throw new Error(`The dictionary data/terms.md needs ${queries.length} searches, but a run can make at most ${maxSearches} (${callsBesidesSearches === 1 ? "one more operation is" : `${callsBesidesSearches} more operations are`} needed to show and apply the changes); remove some spellings`);
@@ -439,6 +589,13 @@ function resolveOverlaps(found) {
   }
   return kept;
 }
+function isWordCharacterAt(text, index) {
+  const code = text.charCodeAt(index);
+  if (code < 128) {
+    return code >= 48 && code <= 57 || code >= 65 && code <= 90 || code >= 97 && code <= 122 || code === 95;
+  }
+  return isWordCharacter(characterAt(text, index));
+}
 function isWordCharacter(character) {
   if (character === void 0) {
     return false;
@@ -447,7 +604,7 @@ function isWordCharacter(character) {
   if (code < 128) {
     return code >= 48 && code <= 57 || code >= 65 && code <= 90 || code >= 97 && code <= 122 || code === 95;
   }
-  return /[\p{Alphabetic}\p{M}\p{Nd}\p{Pc}\p{Join_Control}]/u.test(character);
+  return getWordCharacterPattern().test(character);
 }
 function characterBefore(text, index) {
   if (index <= 0) {

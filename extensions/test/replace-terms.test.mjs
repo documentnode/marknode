@@ -44,8 +44,13 @@ function assertRustCompatiblePattern(pattern) {
  * `|`, capturing and non-capturing groups, `(?-i:...)`, `[...]` classes under `(?-i:...)`); anything else throws,
  * so an unmodelled construct cannot pass unnoticed.
  */
+const WORD_CHARACTER_CLASS = '[\\p{Alphabetic}\\p{M}\\p{Nd}\\p{Pc}\\p{Join_Control}]';
+/** Rust's `\b` (Unicode): between a word character and a character that is none, or the start or end of the text. */
+const UNICODE_WORD_BOUNDARY = `(?:(?<=${WORD_CHARACTER_CLASS})(?!${WORD_CHARACTER_CLASS})|(?<!${WORD_CHARACTER_CLASS})(?=${WORD_CHARACTER_CLASS}))`;
+
 function toJavaScriptPattern(rustPattern, caseInsensitive) {
-  const escapeLiteral = (character) => character.replace(/[.*+?^${}()|[\]\\/-]/g, '\\$&');
+  // For a RegExp in unicode mode: a `-` outside a class is no syntax character, and `\-` is refused there.
+  const escapeLiteral = (character) => character.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
   const flagStack = [caseInsensitive];
   let source = '';
   for (let index = 0; index < rustPattern.length; index++) {
@@ -54,7 +59,7 @@ function toJavaScriptPattern(rustPattern, caseInsensitive) {
     if (character === '\\') {
       character = rustPattern[++index];
       if (character === 'b') {
-        source += '\\b';
+        source += UNICODE_WORD_BOUNDARY;
         continue;
       }
     } else if (character === '(') {
@@ -106,9 +111,11 @@ function comparePositions(a, b) {
  * is the document, which `replaceText` edits. It counts every call the host counts (`find`, every `ui.*`,
  * `replaceText`; not `readTable`) in `log.calls` and enforces the 1024-byte query and 200-call limits.
  *
- * The regex model is faithful for ASCII text only: case-insensitive queries are modelled by `toJavaScriptPattern`
- * per UTF-16 unit (so no multi-unit or Unicode-only case folding), and JavaScript's `\b` is an ASCII word boundary
- * where Rust's is Unicode. The real Rust engine is not available to these tests.
+ * The regex model is faithful for text whose letters have a single-unit lower and upper case: case-insensitive queries
+ * are modelled by `toJavaScriptPattern` per UTF-16 unit (so no multi-unit or Unicode-only case folding), and `\b` is
+ * the Unicode word boundary of Rust (`UNICODE_WORD_BOUNDARY`: Alphabetic, Mark, Nd, Pc and Join_Control are word
+ * characters), which is what the extension's `isWordCharacter` assumes. The real Rust engine is not available to
+ * these tests; it was compared with this model by hand (see doc/testing/replace-terms-example.md).
  */
 function createFakeContext({ text, lines = text.split('\n'), termsMarkdown = shippedTermsMarkdown, sections = {}, target = null, selection = null, review = (items) => items, ignoreFindLimit = false }) {
   const log = { queries: [], findOptions: [], reviews: [], replaceCalls: [], toasts: [], selects: [], calls: 0 };
@@ -136,7 +143,7 @@ function createFakeContext({ text, lines = text.split('\n'), termsMarkdown = shi
         assert.equal(options.skip, 'code');
         assertRustCompatiblePattern(query);
         const source = toJavaScriptPattern(query, !options.caseSensitive);
-        const pattern = new RegExp(options.wholeWord ? `\\b(?:${source})\\b` : `(?:${source})`, 'g');
+        const pattern = new RegExp(options.wholeWord ? `${UNICODE_WORD_BOUNDARY}(?:${source})${UNICODE_WORD_BOUNDARY}` : `(?:${source})`, 'gu');
         const handle = options.node;
         const indexPath = handle === undefined ? undefined : (handle.node ?? handle).indexPath;
         const [firstLine, lastLine] = indexPath === undefined ? [0, lines.length - 1] : sections[indexPath];
@@ -431,7 +438,8 @@ test('the first pass searches every spelling plainly, including one equal to its
   const { context, log } = createFakeContext({ text: 'MarkNode email', termsMarkdown });
   await replaceTerms(context);
   // "MarkNode" as correct text is not an entry of its own: the row's spelling "MarkNode" (without case) already matches it.
-  assert.deepEqual(log.queries, ['(Marknode)|(MarkNode)', '(e\\-mail)|(email)']);
+  // So is `email`, the exact replacement of its row: a spelling equal to its replacement is correct text, in a query apart from the spellings (`e-mail`).
+  assert.deepEqual(log.queries, ['(Marknode)|(MarkNode)', '(e\\-mail)', '(email)']);
   assert.deepEqual(log.toasts, ['No terms to replace']);
 });
 
@@ -825,9 +833,10 @@ function useFakeClock(context, findDurationMs) {
  * window to line 499), one line (600) with a wrong "Zeta2" that only the second pass of the match-case query reaches.
  */
 function twoTruncatedQueriesDictionary() {
-  const termsMarkdown = dictionary([['Marknode', 'MarkNode'], ['Zeta; Zeta2', 'Zeta', 'yes']]);
-  const lines = createLines(1001, 'MarkNode Zeta Zeta');
-  lines[600] = 'MarkNode Zeta2';
+  // The correct `Mark Node` and `Node Zeta` overlap, so they are in two queries (with `Zeta`, which holds the start of neither): both are dense with correct text.
+  const termsMarkdown = dictionary([['mark node', 'Mark Node'], ['node zeta', 'Node Zeta'], ['Zeta2', 'Zeta']]);
+  const lines = createLines(1001, 'Mark Node Zeta');
+  lines[600] = 'Mark Node Zeta2';
   return { termsMarkdown, lines };
 }
 
@@ -843,15 +852,19 @@ async function runReplaceWithFakeClock(findDurationMs, { termsMarkdown, lines })
 }
 
 test('the second pass searches the earliest-truncated query first and stops starting searches past the time budget', async () => {
-  const log = await runReplaceWithFakeClock(700, twoTruncatedQueriesDictionary());
-  // Two queries searched with a small limit (1400 ms), both again with the limit 1000 (2800 ms); then the match-case
-  // query, truncated first at line 499, is searched again (3500 ms); the ignore-case query, truncated at line 999, is
-  // not: its window ends the list at line 999.
-  assert.equal(log.queries.length, 5);
-  assert.deepEqual(log.findOptions.map((options) => options.limit), [48, 48, 1000, 1000, 1000]);
+  // Three queries searched with a small limit, the two of correct text again with the limit 1000 (one search each); then the
+  // query truncated first (`Mark Node` and `Zeta`: 2 matches a line, so at line 499) is searched again without its correct
+  // `Zeta`. The other group, `Node Zeta`, is unchanged and already at the limit 1000: it is not searched again.
+  const log = await runReplaceWithFakeClock(500, twoTruncatedQueriesDictionary());
+  assert.equal(log.queries.length, 6);
+  assert.deepEqual(log.findOptions.map((options) => options.limit), [48, 48, 48, 1000, 1000, 1000]);
+  assert.ok(log.queries[5].startsWith('(mark node)|((?-i:z)eta'), log.queries[5]);
   assert.deepEqual(log.reviews[0].items.map((item) => [item.replacement, item.range.start.line]), [['Zeta', 600]]);
-  // The ignore-case query's second pass was not started: the list ends at its window, and the note says the time stopped it.
-  assert.equal(log.reviews[0].options.note, stoppedEarlyNote(1, TIME_LIMIT));
+  // 600 ms for each search: the fifth ends past the budget, the second pass is not started, and the list ends at line 499, before the change.
+  const stopped = await runReplaceWithFakeClock(600, twoTruncatedQueriesDictionary());
+  assert.equal(stopped.queries.length, 5);
+  assert.equal(stopped.reviews.length, 0);
+  assert.deepEqual(stopped.toasts, [stoppedEarlyToast(TIME_LIMIT)]);
 });
 
 test('past the time budget after the first pass, no second pass runs and the first-pass result says so', async () => {
@@ -865,7 +878,8 @@ test('with the time to spare, both truncated queries are searched again', async 
   const log = await runReplaceWithFakeClock(10, twoTruncatedQueriesDictionary());
   assert.equal(log.queries.length, 6);
   assert.deepEqual(log.reviews[0].items.map((item) => [item.replacement, item.range.start.line]), [['Zeta', 600]]);
-  assert.equal(log.reviews[0].options.note, undefined);
+  // `Node Zeta` begins inside `Mark Node` and ends beyond it, so its query keeps its correct text and stays truncated at line 999: the list may go on past it.
+  assert.equal(log.reviews[0].options.note, 'Showing the first 1; run again for the rest');
 });
 
 test('a spelling equal to its replacement only by Unicode lowercasing is not taken for it: it is searched plainly, not lost', async () => {
@@ -2111,17 +2125,203 @@ test('correct text that contains another correct text is in a query of its own t
   assert.ok(log.queries.every((query) => !(query.includes('(Editor Pro Node)') && query.includes('(Pro Node)'))), log.queries.join('  '));
 });
 
-test('spellings that overlap by a word share no query, up to 500 texts that can hold the start of another; a dictionary with more is packed as it fills', async () => {
-  const chainRows = (count) => Array.from({ length: count }, (_, index) => [`alpha${index} alpha${index + 1}`, `R${index}`]);
-  const hasQueryWithBoth = (queries, first, second) => queries.some(([, query]) => query.includes(`(${first})`) && query.includes(`(${second})`));
-  // 300 rows: 299 spellings hold the first word of the next one (`alpha11 alpha12` holds `alpha12`).
-  const small = await replaceQueriesOf(chainRows(300));
+/** The rows of a chain of `count` spellings that each hold the first word of the next one (`alpha11 alpha12` holds `alpha12`). */
+const chainRows = (count, matchCase = 'no') => Array.from({ length: count }, (_, index) => [`alpha${index} alpha${index + 1}`, `R${index}`, matchCase]);
+const hasQueryWithBoth = (queries, first, second) => queries.some(([, query]) => query.includes(`(${first})`) && query.includes(`(${second})`));
+
+test('spellings that overlap by a word share no query, up to the work budget; the texts beyond it are packed as they fill', async () => {
+  // 12 rows: 11 spellings hold the first word of the next one (`alpha3 alpha4` holds `alpha4`), well within the work budget (at least `MIN_OVERLAP_CHECK_WORK`).
+  const small = await replaceQueriesOf(chainRows(12));
   assert.ok(small.length > 2, 'the chain needs more than the 2 queries its size alone would');
-  assert.ok(!hasQueryWithBoth(small, 'alpha11 alpha12', 'alpha12 alpha13'));
-  assert.ok(!hasQueryWithBoth(small, 'alpha20 alpha21', 'alpha21 alpha22'));
-  // 600 rows: 599 such spellings are over the 500 the check looks at, so the queries are packed as they fill.
+  assert.ok(!hasQueryWithBoth(small, 'alpha3 alpha4', 'alpha4 alpha5'));
+  assert.ok(!hasQueryWithBoth(small, 'alpha9 alpha10', 'alpha10 alpha11'));
+  // 600 rows: the work budget (`OVERLAP_CHECK_WORK_PER_ENTRY` for each entry) covers the first part of the chain, in dictionary order, and not the rest.
   const big = await replaceQueriesOf(chainRows(600));
-  assert.ok(hasQueryWithBoth(big, 'alpha11 alpha12', 'alpha12 alpha13'));
+  assert.ok(!hasQueryWithBoth(big, 'alpha11 alpha12', 'alpha12 alpha13'));
+  assert.ok(hasQueryWithBoth(big, 'alpha590 alpha591', 'alpha591 alpha592'));
+});
+
+/** The changes one run of Replace terms proposes over `lines`: [replacement, matched text]. The document is not edited. */
+async function proposalsOf(rows, lines) {
+  const { context, log } = createFakeContext({ text: '', lines, termsMarkdown: dictionary(rows), review: () => [] });
+  await replaceTerms(context);
+  return (log.reviews[0]?.items ?? []).map((item) => [item.replacement, lines[item.range.start.line].slice(item.range.start.column, item.range.end.column)]);
+}
+
+/** One ASCII letter for each letter beyond ASCII that the tests below use (a code unit each, of the same case), so a text can be compared with its ASCII analogue. */
+const ASCII_ANALOGUE = Object.fromEntries([...'ÉéÜüÄäÖö'].map((letter, index) => [letter, 'EeUuAaOo'[index]])
+  .concat([...'абвгдежзийклмнопрстуфхцчшщыъьэюя'].map((letter, index) => [letter, 'abvgdejziyklmnoprstufhcqwxYJKEQR'[index]]))
+  .concat([...'АБВГДЕЖЗИЙКЛМНОПРСТУФХЦЧШЩЫЪЬЭЮЯ'].map((letter, index) => [letter, 'ABVGDEJZIYKLMNOPRSTUFHCQWXYJKEQR'[index]])));
+const toAsciiAnalogue = (text) => [...text].map((character) => ASCII_ANALOGUE[character] ?? character).join('');
+
+test('texts that begin or end with a letter beyond ASCII overlap like their ASCII analogue: the correct texts stay apart and nothing inside them is changed', async () => {
+  const cases = [
+    // The second text begins with `é`, and the correct `Big Élan` holds it.
+    { rows: [['the big', 'The Big'], ['oldbig', 'Big Élan'], ['Pro', 'Élan Pro']], line: 'Read the Big élan pro now.', expected: [['The Big', 'the Big'], ['Élan Pro', 'élan pro']] },
+    // Cyrillic: the `Про` inside the correct `Офис Про` is not changed.
+    { rows: [['это большой', 'этот большой'], ['старбол', 'Большой Офис'], ['офиспро', 'Офис Про'], ['Про', 'Профессионал']], line: 'Читай это Большой Офис Про сейчас.', expected: [['этот большой', 'это Большой']] },
+    // `hü` and `ün` are two correct texts that hold each other's start, beginning and ending with letters beyond ASCII.
+    { rows: [['Docs Handbuch', 'DH'], ['hü', 'Handbuch Über'], ['ün', 'Über Node'], ['node', 'Node.js']], line: 'Docs Handbuch Über Node', expected: [['DH', 'Docs Handbuch']] },
+    { rows: [['mark node', 'Mark Node'], ['node éditeur', 'NodeEditor'], ['éditeur pro max', 'EPM'], ['pro max', 'ProMax']], line: 'Use mark node éditeur pro max.', expected: [['Mark Node', 'mark node'], ['EPM', 'éditeur pro max']] },
+    // Match case: the exact `Über Pro` is a correct text that the dropped `Docs Über` (inside `Google Docs`) must not consume.
+    { rows: [['Google Docs', 'Google Docs'], ['Docs Über', 'DÜ', 'yes'], ['Über Pro', 'Über Pro', 'yes'], ['Pro', 'Professional', 'yes']], line: 'Open Google Docs Über Pro.', expected: [] },
+    // A text that ends with a letter beyond ASCII (the earlier `Docs Café` wins over the correct `Café Pro`, so `Pro` is proposed, as one scan of the text would), and one that begins with it.
+    { rows: [['Docs Café', 'DC'], ['cp', 'Café Pro'], ['Pro', 'Professional']], line: 'Docs Café Pro', expected: [['DC', 'Docs Café'], ['Professional', 'Pro']] },
+    { rows: [['Docs Editor', 'DE'], ['ep', 'Editor Über'], ['un', 'Über Node'], ['Node', 'NODEX']], line: 'Docs Editor Über Node', expected: [['DE', 'Docs Editor']] },
+  ];
+  for (const { rows, line, expected } of cases) {
+    const analogue = await proposalsOf(rows.map((row) => row.map(toAsciiAnalogue)), [toAsciiAnalogue(line)]);
+    const proposals = await proposalsOf(rows, [line]);
+    assert.deepEqual(proposals, expected, line);
+    assert.deepEqual(proposals.map((proposal) => proposal.map(toAsciiAnalogue)), analogue, line);
+  }
+});
+
+test('letters outside the BMP count as word characters when texts are split into words: Docs 𝒜ditor and 𝒜ditor Pro overlap', async () => {
+  // `𝒜` (U+1D49C) is a letter of two code units; the split of the texts into words must keep their offsets. The earlier `Docs 𝒜ditor` wins over the correct `𝒜ditor Pro`, so `Pro` is proposed.
+  const proposals = await proposalsOf([['Docs 𝒜ditor', 'DE'], ['ep', '𝒜ditor Pro'], ['Pro', 'Professional']], ['Docs 𝒜ditor Pro']);
+  const analogue = await proposalsOf([['Docs Aditor', 'DE'], ['ep', 'Aditor Pro'], ['Pro', 'Professional']], ['Docs Aditor Pro']);
+  assert.deepEqual(proposals, [['DE', 'Docs 𝒜ditor'], ['Professional', 'Pro']]);
+  assert.deepEqual(proposals.map((proposal) => proposal.map((text) => text.replaceAll('𝒜', 'A'))), analogue);
+});
+
+test('a match-case spelling that is its replacement is correct text: it is searched apart from the spellings', async () => {
+  // `Docs` -> `Docs` (Match case yes) shields; it must not share a query with the spelling `Pro`, or a dropped match of one consumes the other.
+  assert.deepEqual(await replaceQueriesOf([['Pro', 'Professional', 'yes'], ['Docs', 'Docs', 'yes']]), [[true, '(Pro)'], [true, '(Professional)|(Docs)']]);
+  // Run on the text: the `Docs` of `Google Docs` (identity row, exact) is not replaced, and `Docs Pro` stays.
+  const rows = [['Google Docs', 'Google Docs', 'yes'], ['Docs', 'documents', 'yes'], ['Zed', 'Docs Pro', 'yes']];
+  assert.deepEqual(await proposalsOf(rows, ['Open Google Docs now.']), []);
+});
+
+test('a spelling the interior of a longer correct text contains: Pro Node inside Editor Pro Node Ultra is searched apart from it', async () => {
+  // `Docs Editor` is kept and drops the correct `Editor Pro Node Ultra` that starts inside it; `Pro Node` lies in the middle of that text, not at its end, and must not share a query with it
+  // (in one query it would have consumed the `Node` that the dropped text needed, and `Node` would be changed).
+  const rows = [['Docs Editor', 'DE'], ['epnu', 'Editor Pro Node Ultra'], ['pn', 'Pro Node'], ['Node', 'NODEX']];
+  assert.deepEqual(await proposalsOf(rows, ['Docs Editor Pro Node Ultra']), [['DE', 'Docs Editor']]);
+});
+
+test('a text within the rest of another is found when many texts begin with the same word, and when few do', async () => {
+  // `pro max` lies within `a pro max plus` from its second word, and `pro` ends it from its third; eight texts begin with `pro` (more than `a pro max plus` has places where a text can end after it),
+  // so they are looked up by slice, and with two texts they are tried one by one. Either way the texts that overlap are in queries apart.
+  const crowd = ['pro a', 'pro b', 'pro c', 'pro d', 'pro e', 'pro f'].map((spelling, index) => [spelling, `Crowd${index}`]);
+  const crowded = await replaceQueriesOf([['a pro max plus', 'A'], ['pro max', 'B'], ['pro', 'C'], ...crowd]);
+  assert.ok(!hasQueryWithBoth(crowded, 'a pro max plus', 'pro max'));
+  assert.ok(!hasQueryWithBoth(crowded, 'a pro max plus', 'pro'));
+  const few = await replaceQueriesOf([['a pro max plus', 'A'], ['pro max', 'B'], ['pro', 'C']]);
+  assert.ok(!hasQueryWithBoth(few, 'a pro max plus', 'pro max'));
+  assert.ok(!hasQueryWithBoth(few, 'a pro max plus', 'pro'));
+  // A text that ends where the other ends, found by slice among eight texts that begin with `pro`: `pro max` ends `x pro max`.
+  const atEnd = await replaceQueriesOf([['x pro max', 'A'], ['pro max', 'C'], ...crowd, ['pro g', 'G'], ['pro h', 'H']]);
+  assert.ok(!hasQueryWithBoth(atEnd, 'x pro max', 'pro max'));
+});
+
+test('texts that begin with a non-word character overlap a text that holds it after a word: docs.net pro and .net pro max', async () => {
+  // `.net pro max` starts at the `.` inside `docs.net pro` (a word boundary: `s` and `.`) and continues beyond it.
+  const queries = await replaceQueriesOf([['docs.net pro', 'A'], ['.net pro max', 'B']]);
+  assert.ok(!hasQueryWithBoth(queries, 'docs\\.net pro', '\\.net pro max'));
+});
+
+test('replacements with a non-word edge: a text that ends in a word character is no overlap for one that goes on with a word character, and one ending in a non-word character is one inside a run of them', async () => {
+  // `#pro` ends in a word character and carries `\b` there, so `property!` cannot start inside it and go on: one query holds both.
+  const together = await replaceQueriesOf([['a', '#pro'], ['b', 'property!']]);
+  assert.ok(hasQueryWithBoth(together, '\\#pro\\b', '\\bproperty!'), together.join('  '));
+  // `a.` ends in a non-word character, so it can end inside the run `.-` of `#a.-b!` (no word boundary there): two queries.
+  const apart = await replaceQueriesOf([['x', '#a.-b!'], ['y', 'a.']]);
+  assert.ok(apart.some(([, query]) => query.includes('\\ba\\.')) && !hasQueryWithBoth(apart, '\\#a\\.\\-b!', '\\ba\\.'), apart.join('  '));
+});
+
+test('one spelling that begins with a punctuation character does not spend the work budget of the texts that cannot begin with it', async () => {
+  // `.net` makes the spellings that hold a `.` candidates, and none of the 300 six-word spellings holds one: they are not walked, and the work budget is left for the four rows after them,
+  // whose `node editor` is dropped inside `mark node` and must not consume the `editor` of the `editor pro max` after it.
+  const filler = Array.from({ length: 300 }, (_, index) => [`visual studio code tool ${index} x`, `VisualTool${index}`]);
+  const rows = [['.net', '.NET'], ...filler, ['mark node', 'Mark Node'], ['node editor', 'NodeEditor'], ['editor pro max', 'EPM'], ['pro max', 'ProMax']];
+  assert.deepEqual(await proposalsOf(rows, ['Use mark node editor pro max.']), [['Mark Node', 'mark node'], ['EPM', 'editor pro max']]);
+});
+
+test('the correct text is looked at for overlaps before the spellings: a long chain of spellings does not use up the budget of correct texts that overlap', async () => {
+  // `Editor Pro Node` and `Pro Node` (the replacements of `epn` and `pn`) must be in queries apart, or the dropped `Editor Pro Node` (it starts inside the kept `Docs Editor`) has consumed `Pro Node`, and `Node` is changed.
+  const rows = [...chainRows(600), ['Docs Editor', 'DE'], ['epn', 'Editor Pro Node'], ['pn', 'Pro Node'], ['Node', 'NODEX']];
+  assert.deepEqual(await proposalsOf(rows, ['Docs Editor Pro Node']), [['DE', 'Docs Editor']]);
+});
+
+test('the work of looking for overlaps is bounded: the texts a dictionary can hold the start of are tried a bounded number of times', async () => {
+  // 300 texts `pro x<i>` and 300 texts `y<j> pro x<j>`: each of the second kind holds a different rest (`pro x<j>`) that every one of the first kind could begin with. Without the work budget the search makes
+  // about 21,500 `startsWith` calls before the first search; with it about 1,800 (a call is about 5 to 30 µs in the script host).
+  const rows = [
+    ...Array.from({ length: 300 }, (_, index) => [`pro x${index}`, `Item${index}`]),
+    ...Array.from({ length: 300 }, (_, index) => [`y${index} pro x${index}`, `Y${index}`]),
+  ];
+  const { context, log } = createFakeContext({ text: 'x', termsMarkdown: dictionary(rows) });
+  const startsWith = String.prototype.startsWith;
+  let callsBeforeFirstSearch = 0;
+  let isCounting = true;
+  const counting = mock.method(String.prototype, 'startsWith', function (...args) {
+    callsBeforeFirstSearch += isCounting ? 1 : 0;
+    return startsWith.apply(this, args);
+  });
+  const find = context.doc.find;
+  context.doc.find = (...args) => {
+    isCounting = false;
+    return find(...args);
+  };
+  try {
+    await replaceTerms(context);
+  } finally {
+    counting.mock.restore();
+  }
+  assert.ok(log.queries.length > 0);
+  assert.ok(callsBeforeFirstSearch < 10000, `${callsBeforeFirstSearch} startsWith calls before the first search`);
+});
+
+test('a dictionary of a few very long texts is not scanned for overlaps: scanning counts as work', async () => {
+  // 24 one-word spellings of 900 characters are 21,600 characters to scan (32 to a unit), more than the budget of a dictionary of 52 entries (at least `MIN_OVERLAP_CHECK_WORK`), so the two spellings that overlap in it are packed as they fill.
+  const filler = Array.from({ length: 24 }, (_, index) => [String.fromCharCode(97 + index).repeat(900), `F${index}`]);
+  const queries = await replaceQueriesOf([...filler, ['mark node', 'Mark Node X'], ['node editor', 'NE']]);
+  assert.ok(hasQueryWithBoth(queries, 'mark node', 'node editor'));
+  assert.ok(!hasQueryWithBoth(await replaceQueriesOf([['mark node', 'Mark Node X'], ['node editor', 'NE']]), 'mark node', 'node editor'));
+});
+
+test('a spelling of many repeated words is looked up once, not once for each word', async () => {
+  // The 340 words `a0` of one spelling begin only that spelling: they are not looked up one by one (over 340 `Map.get` calls if they were).
+  const spelling = Array(340).fill('a0').join(' ');
+  const { context } = createFakeContext({ text: 'x', termsMarkdown: dictionary([[spelling, 'B0']]) });
+  const mapGet = Map.prototype.get;
+  let callsBeforeFirstSearch = 0;
+  let isCounting = true;
+  const counting = mock.method(Map.prototype, 'get', function (...args) {
+    callsBeforeFirstSearch += isCounting ? 1 : 0;
+    return mapGet.apply(this, args);
+  });
+  const find = context.doc.find;
+  context.doc.find = (...args) => {
+    isCounting = false;
+    return find(...args);
+  };
+  try {
+    await replaceTerms(context);
+  } finally {
+    counting.mock.restore();
+  }
+  assert.ok(callsBeforeFirstSearch < 100, `${callsBeforeFirstSearch} Map.get calls before the first search`);
+});
+
+test('a truncated query with nothing to leave out and the largest limit is not searched again in the second pass', async () => {
+  // `Pro` -> `Pro Max` (Match case yes) over 1500 lines of `Pro Max`: every `Pro` is inside the correct `Pro Max` and dropped, so the first 1000 matches of `(Pro)` are no change. Nothing can be left out of that query
+  // (its spelling is not its replacement), and it was already searched with the limit 1000 while the search grew: the second pass would only repeat it.
+  const lines = [...createLines(1500, 'Pro Max here'), ...createLines(5, 'Pro alone')];
+  const { context, log } = createFakeContext({ text: '', lines, termsMarkdown: dictionary([['Pro', 'Pro Max', 'yes']]) });
+  await replaceTerms(context);
+  assert.deepEqual(log.queries.map((query, index) => [query, log.findOptions[index].limit]), [['(Pro)', 48], ['(Pro Max)', 48], ['(Pro)', 1000], ['(Pro Max)', 1000]]);
+  assert.deepEqual(log.toasts, [TOO_MANY_CORRECT_MESSAGE]);
+});
+
+test('a spelling is dropped as inside its own replacement only where the replacement stands whole-word and exactly as written', async () => {
+  // `MyGoogle Docs`: the replacement `Google Docs` is there, but not at a word boundary: `Docs` is still proposed.
+  assert.deepEqual(await proposalsOf([['Docs', 'Google Docs', 'yes']], ['MyGoogle Docs here']), [['Google Docs', 'Docs']]);
+  // `Docs Professional`: the replacement `Docs Pro` is there, but its end is not at a word boundary.
+  assert.deepEqual(await proposalsOf([['Docs', 'Docs Pro', 'yes']], ['Docs Professional']), [['Docs Pro', 'Docs']]);
+  // A lowercase variant of the replacement is no reason to leave the spelling: `max pro` of `gold max pro` is a variant of `Max Pro` that the earlier `gold max` overlaps and drops.
+  assert.deepEqual(await proposalsOf([['gold max', 'GM'], ['Pro', 'Max Pro']], ['gold max pro']), [['GM', 'gold max'], ['Max Pro', 'pro']]);
 });
 
 test('a spelling inside its own row\'s correct text is not proposed even when the correct text was lost to its own overlap: Pro Pro -> Pro Pro Pro reaches a fixed point', async () => {
@@ -2150,10 +2350,9 @@ test('limit (README): a text that overlaps itself consumes its own next occurren
   assert.deepEqual(log.reviews[0].items.map((item) => [item.replacement, item.range.start.column]), [['DB', 0], ['BORAX', 10], ['BORAX', 15]]);
 });
 
-test('limit (README): with more than 500 texts that can hold the start of another, a dropped spelling hides the next one of its query again', async () => {
-  // 600 match-case spellings that each hold the first word of the next put that class over the 500 the check looks at: its spellings are packed as they fill.
-  const chainRows = Array.from({ length: 600 }, (_, index) => [`alpha${index} alpha${index + 1}`, `R${index}`, 'yes']);
-  const rows = [['Google Docs', 'GDocs'], ['Docs Editor', 'DE', 'yes'], ['Editor Pro', 'EP', 'yes'], ...chainRows];
+test('limit (README): where the work budget runs out, a dropped spelling hides the next one of its query again', async () => {
+  // 600 match-case spellings that each hold the first word of the next use up the budget of that class before the three rows after them are looked at: they are packed as they fill.
+  const rows = [...chainRows(600, 'yes'), ['Google Docs', 'GDocs'], ['Docs Editor', 'DE', 'yes'], ['Editor Pro', 'EP', 'yes']];
   const lines = ['Open Google Docs Editor Pro.'];
   const { context, log } = createFakeContext({ text: '', lines, termsMarkdown: dictionary(rows) });
   await replaceTerms(context);
@@ -2162,6 +2361,10 @@ test('limit (README): with more than 500 texts that can hold the start of anothe
   const second = createFakeContext({ text: '', lines: ['Open GDocs Editor Pro.'], termsMarkdown: dictionary(rows) });
   await replaceTerms(second.context);
   assert.deepEqual(second.log.reviews[0].items.map((item) => item.replacement), ['EP']);
+  // The same three rows first in the dictionary are looked at before the chain, and nothing is hidden: both are proposed at once.
+  const first = createFakeContext({ text: '', lines: ['Open Google Docs Editor Pro.'], termsMarkdown: dictionary([...rows.slice(600), ...rows.slice(0, 600)]) });
+  await replaceTerms(first.context);
+  assert.deepEqual(first.log.reviews[0].items.map((item) => item.replacement), ['GDocs', 'EP']);
 });
 
 test('texts that cannot overlap share a query as before: words that begin no other text, or texts that only begin alike', async () => {
@@ -2193,7 +2396,6 @@ test('an exact replacement with a non-word edge beside a correct text it overlap
 
 test('a spelling inside a case variant is found at the right place when a character before it has a longer lower case (İ)', async () => {
   // `İ` lower-cases to two code units: indexes in the lower-cased line must still be indexes in the line.
-  // (The fake's `\b` knows ASCII only, so `İ` stands inside the replacement.)
   const lines = ['mr İzmir tour, MR İzmir TOUR and Mr İzmir Tourist'];
   const { proposingRuns } = await replaceUntilNothingIsProposed(lines, dictionary([['tour', 'Mr İzmir Tour']]), 6);
   assert.equal(proposingRuns, 1);

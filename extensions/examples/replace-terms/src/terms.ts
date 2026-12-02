@@ -73,8 +73,8 @@ export const MATCH_CONTEXT_UNITS = 40;
  * each row (two spellings and a replacement), the host being two orders of magnitude slower than Node: 0.33 s for the
  * shipped-shape 200 rows (400 spellings), 0.8 s for 600 rows, 1.3 to 1.4 s for 1200 rows of random words, 2.6 to 2.8 s for 2400
  * rows, which leaves 0.2 to 0.4 s of the deadline below for their searches. Keeping overlapping texts apart
- * (`MAX_TEXTS_CHECKED_FOR_OVERLAP`) costs nothing measurable for a dictionary in which no text holds the start of
- * another, and about 0.4 ms for each text that does, up to 0.2 s.
+ * (`OVERLAP_CHECK_WORK_PER_ENTRY`) costs about 0.03 ms for each entry of a dictionary in which no text holds the start
+ * of another, and at most about 0.1 ms for each entry when many do (the work is cut off there).
  * No further search is started once this many milliseconds have passed since the command started (not since its first
  * search: reading the dictionary and building the queries count): the largest search (1000 matches) started just before
  * this limit still ends before 3.5 s, and what follows stays under 1 s. It applies to every search of the first round,
@@ -112,12 +112,39 @@ export const SEARCH_TARGET_MARGIN = 1.5;
 export const RESERVED_SEARCH_ROUNDS = 2;
 
 /**
- * The most texts that `buildQueries` looks at closely for overlaps with other texts (`listOverlappingTexts`), over all
- * its queries. Measured in the script host, a text costs about 0.4 ms there (5 to 60 µs a string operation), so this is
- * about 0.2 s of the 3 s a run may use before its searches; a dictionary with more such texts is packed without the rule,
- * as `packEntries` does.
+ * The work that `buildQueries` may spend on keeping overlapping texts apart (`listOverlappingTexts`), over all its
+ * queries, in units (the weights are below). Measured in the script host (QuickJS in a wasm interpreter, 3 to 30 µs for an
+ * operation, about 10 µs for each array made), a unit costs 9 to 21 µs, about 13 µs, for every shape of dictionary tried.
+ * The budget is `OVERLAP_CHECK_WORK_PER_ENTRY` for each entry of the dictionary, but at least `MIN_OVERLAP_CHECK_WORK`: about
+ * 0.1 ms for each entry, against the 0.3 to 0.7 ms that building the queries costs for it anyway (1.1 to 1.5 ms for each
+ * row). So the check adds at most about a third to the time to the first search whatever the texts hold, and nothing
+ * measurable when no text holds the start of another (2 units for each entry). Measured against the build without the
+ * check, the time to the first search is 1.0 to 1.5 times for every dictionary tried, among them 600 rows in which each
+ * spelling holds the first word of the next one, 550 rows of which 400 begin with one word and 150 end with it, and texts of
+ * 100 common words (see doc/testing/replace-terms-example.md). A dictionary that needs more is packed without the rule for
+ * the texts not yet looked at, as `packEntries` does; the correct text is looked at first and the spellings last, because a
+ * pair of correct texts missed changes correct text, and a pair of spellings missed only loses a change.
  */
-export const MAX_TEXTS_CHECKED_FOR_OVERLAP = 500;
+export const OVERLAP_CHECK_WORK_PER_ENTRY = 8;
+export const MIN_OVERLAP_CHECK_WORK = 400;
+/** The units for each entry of the dictionary for the pass over all its texts that finds the words that begin a text and stand inside another (a few operations, each a few microseconds, on each text). */
+const ENTRY_SCAN_WORK = 2;
+/** A native scan of a text (a regular expression over it) takes about half a microsecond for each character: this many of them are a unit. */
+const CHARACTERS_SCANNED_PER_WORK = 32;
+/** The units for each word of a text that is split into words and looked up. */
+const WORD_WORK = 1;
+/** The units for each word of a text walked word by word (about ten operations). */
+const WALK_WORK = 4;
+/** The units for each place in a text where a word begins another text (a slice of the rest of the text, looked up by that string). */
+const START_WORK = 8;
+/** The units for each text looked at where a word begins another text. */
+const PROBE_WORK = 3;
+/** The units for each pair, or each side, recorded. */
+const LINK_WORK = 4;
+/** A line is tested against this many words that begin texts at most in one regular expression; with more, it is split and its words are looked up. */
+const MAX_WORDS_IN_HIT_PATTERN = 24;
+/** With fewer texts than this that can hold the start of another, no regular expression is built to test them (compiling one takes about 4 ms in the script host). */
+const MIN_TEXTS_FOR_PATTERNS = 150;
 
 const MISSING_TABLE_MESSAGE = 'The dictionary data/terms.md has no table with Find and Replace with columns';
 
@@ -266,193 +293,466 @@ function packEntries(entries: readonly QueryEntry[], caseSensitive: boolean, who
   return queries;
 }
 
-/** A character that is not an ASCII letter, digit, `_` or space (see `listOverlappingTexts`). */
-const NOT_ASCII_WORD_OR_SPACE = /[^A-Za-z0-9_ \n]/g;
+/** The characters of a text that `isWordCharacter` knows as word characters, as the Unicode classes of its expression. */
+const WORD_CHARACTER_CLASSES = '\\p{Alphabetic}\\p{M}\\p{Nd}\\p{Pc}\\p{Join_Control}';
 
-/** What is left of `MAX_TEXTS_CHECKED_FOR_OVERLAP` while the queries of one dictionary are built. */
-interface OverlapCheckBudget {
-  textsLeft: number;
+/**
+ * The expressions are built when first needed: the script host compiles every expression literal with Unicode classes
+ * (about 4 ms each) whenever it loads the script, and an ASCII dictionary needs none of them.
+ */
+let wordCharacterPattern: RegExp | undefined;
+let nonWordBmpCharacterPattern: RegExp | undefined;
+let nonWordAstralCharacterPattern: RegExp | undefined;
+
+/** One word character, as `isWordCharacter` decides for a character beyond ASCII. */
+function getWordCharacterPattern(): RegExp {
+  wordCharacterPattern ??= new RegExp(`[${WORD_CHARACTER_CLASSES}]`, 'u');
+  return wordCharacterPattern;
 }
 
-/** A place in a text where another text can start, with the length of the first word the text there begins with (0 when it begins with a non-word character). */
+/**
+ * `text` with every character that is no word character (`isWordCharacter`), space or newline turned into spaces, as
+ * long as `text`: a character outside the BMP becomes two spaces and any other one space (in unicode mode a surrogate
+ * pair is one character, so two expressions). An ASCII text takes one expression without Unicode classes.
+ */
+function replaceNonWordCharactersWithSpaces(text: string): string {
+  if (/^[\x00-\x7f]*$/.test(text)) {
+    return text.replace(/[^A-Za-z0-9_ \n]/g, ' ');
+  }
+  nonWordBmpCharacterPattern ??= new RegExp(`[^${WORD_CHARACTER_CLASSES} \\n\\u{10000}-\\u{10FFFF}]`, 'gu');
+  nonWordAstralCharacterPattern ??= new RegExp(`[^${WORD_CHARACTER_CLASSES} \\n\\u{0}-\\u{FFFF}]`, 'gu');
+  return text.replace(nonWordBmpCharacterPattern, ' ').replace(nonWordAstralCharacterPattern, '  ');
+}
+
+/** What is left of the work the overlap checks of all the queries of one dictionary may do (`OVERLAP_CHECK_WORK_PER_ENTRY`). */
+interface OverlapCheckBudget {
+  workLeft: number;
+}
+
+/**
+ * Entries that all overlap the same other entries, kept once instead of as a pair for each of them (a pair-heavy
+ * dictionary has millions): the packing marks the queries that hold a member of the side, and an entry that overlaps the
+ * side is kept out of them.
+ */
+interface OverlapSide {
+  /** The entries of the side, by index. */
+  indexes: number[];
+  /** The queries that hold a member, by query index (`hasMemberInQuery`) and as a list. */
+  queryIndexes: number[];
+  hasMemberInQuery: boolean[];
+}
+
+/**
+ * The overlaps of the entries of one group, by entry index (arrays with holes: none for an entry without any).
+ * `overlappingIndexes[i]` lists the entries that overlap entry `i` one by one. `ownSides[i]` are the sides entry `i`
+ * is a member of, and `facingSides[i]` the sides each of whose members overlaps entry `i`: a side and its facing side
+ * make a pair of every member of the one with every member of the other.
+ */
+interface OverlapConflicts {
+  hasOverlaps: boolean;
+  overlappingIndexes: number[][];
+  ownSides: OverlapSide[][];
+  facingSides: OverlapSide[][];
+}
+
+/** A place in a text where other texts can start, with the entries whose texts can start there. */
 interface StartInText {
   offset: number;
-  firstWordLength: number;
+  entriesThere: readonly number[];
+  /** The index in the `boundaries` of the text of the first place where a text can end beyond `offset`. */
+  firstEndIndex: number;
+}
+
+/** A text looked at closely: where other texts can start in it, and where a text can end in it. */
+interface TextPlaces {
+  starts: StartInText[];
+  /** The offsets in ascending order where a text found inside it can end, as in `canTextEndAt` for a whole-word one; null when every text must be looked at for each start. */
+  boundaries: number[] | null;
+}
+
+/** The entries of a group by what their texts begin with: the first word, or the first character when that is no word character. */
+interface EntriesByStart {
+  entriesByKey: Map<string, number[]>;
+  /** The entries whose text has more than one word (or, without the whole-word option, all of them): the ones that can hold the start of another text. */
+  entriesThatMayHoldStarts: number[];
+  /** True when some text begins with a non-word character: a text can then hold its start after any word. */
+  hasNonWordStart: boolean;
+  /** Tests whether a text holds a non-word character that begins some text; null when no text does, or when there are few texts (`MIN_TEXTS_FOR_PATTERNS`: building the pattern costs more than it saves). */
+  nonWordStartPattern: RegExp | null;
+  /** Tests whether a line holds, after its first word, one of a few words that begin texts; null when there are more of them than `MAX_WORDS_IN_HIT_PATTERN`, or few texts. */
+  hitWordPattern: RegExp | null;
+}
+
+/** The words that begin some text and also stand inside another text (or inside the same one), and whether some text begins with a non-word character. */
+interface WordsBeginningAndInsideTexts {
+  words: string[];
+  hasNonWordStart: boolean;
+}
+
+/** The state of the search for the overlaps of the entries of one group. */
+interface OverlapSearch {
+  foldedTexts: readonly string[];
+  wholeWord: boolean;
+  conflicts: OverlapConflicts;
+  overlapCheckBudget: OverlapCheckBudget;
+  /** The texts that begin with a rest of a text and continue beyond it, by that rest; null for a rest with none. */
+  extendingSidesByRest: Map<string, ExtendingSides | null>;
+  /** By entry index: the last entry that was linked to it, so that a pair found again is not recorded again. */
+  lastLinkedFrom: number[];
+  /** The entries by text, built when first needed. */
+  entriesByText: Map<string, number[]> | null;
+}
+
+/** The texts that end with a rest of text (`owners`) and the texts that begin with that rest and continue beyond it (`extending`). */
+interface ExtendingSides {
+  owners: OverlapSide;
+  extending: OverlapSide;
+}
+
+/** The offsets (UTF-16 units) strictly inside `text` where a text can start: at a word boundary, and unless `wholeWord` also before any non-word character (a text with a non-word edge carries a `\b` only at a word-character edge). */
+function listStartOffsetsInside(text: string, wholeWord: boolean): number[] {
+  const offsets: number[] = [];
+  let offset = 0;
+  let previousIsWord = false;
+  for (const character of text) {
+    const isWord = isWordCharacter(character);
+    if (offset > 0 && (isWord !== previousIsWord || (!wholeWord && !isWord))) {
+      offsets.push(offset);
+    }
+    previousIsWord = isWord;
+    offset += character.length;
+  }
+  return offsets;
+}
+
+/** True when a text that is found from some offset of `text` can end at `end`: at the end of `text`, at a word boundary, and unless `wholeWord` also after a non-word character. */
+function canTextEndAt(text: string, end: number, wholeWord: boolean): boolean {
+  if (end >= text.length) {
+    return true;
+  }
+  const isWordBefore = isWordCharacter(characterBefore(text, end));
+  return isWordBefore !== isWordCharacterAt(text, end) || (!wholeWord && !isWordBefore);
+}
+
+/** The lines of `wordText` (`textCount` texts joined by newlines, each non-word character turned into a space by `replaceNonWordCharactersWithSpaces`); null when a text held a newline. */
+function splitIntoWordLines(wordText: string, textCount: number): string[] | null {
+  const lines = wordText.split('\n');
+  return lines.length === textCount ? lines : null;
+}
+
+/** A pattern for a character of `characters`, when there is one. */
+function createCharacterClassPattern(characters: readonly string[]): RegExp | null {
+  return characters.length === 0 ? null : new RegExp(`[${characters.map((character) => character.replace(/[\\\]^-]/g, '\\$&')).join('')}]`, 'u');
 }
 
 /**
- * The pairs of texts that a regex alternation must not hold together: for each index (an array with holes: none for a text
- * with no partner), the indexes of the other texts of `foldedTexts` that can start strictly inside it or that it can start strictly inside, in a document where both are
- * matched (`wholeWord`: at word boundaries; otherwise a text also starts, or ends, at a non-word character, as a
- * replacement with a non-word edge carries a `\b` only at a word-character edge). Of two such texts in one query, the
- * earlier match consumes the start of the other, and when that match is later dropped (it overlaps a match of another
- * query) the other is lost, though it is real. Texts that only share a start (one a prefix of the other) are no pair:
- * the longer is tried first, and a match that drops it overlaps the shorter too.
- * A text is found inside another when it is a word-boundary slice of it (looked up as a set member), or when it begins
- * with a tail of it from a boundary, so it continues beyond it (binary search over the sorted texts, as
- * `hasLongerTextWithPrefix`; a whole-word text is sorted with a NUL after its first word, so that a tail that ends in a
- * word does not find the texts whose first word merely begins with it). Not when that tail ends in a word character and
- * the text goes on with one: the first text ends at a word boundary, so no word character can follow it. A text
- * overlapping itself (`Go Go`) is no pair, however much its own occurrences consume each other (a limit in the README: no
- * query can find both, and a spelling inside the lost one may be proposed), and neither are two entries of one text (a
- * spelling and its case variant of one row): where one matches the other does too, and is dropped with it.
- * Cheap for a dictionary with no pair, as most are, because the script host is slow (a call costs about 5 to 60 µs):
- * a whole-word text can only have another text start inside it at the start of a word (or of the non-word characters
- * between two) that is the first word of some text, so only the texts that hold such a word past their first are
- * looked at closely. The words are those of the texts with every character but an ASCII letter, digit, `_` and space
- * taken for a boundary, which only adds candidates.
+ * The words of `lines` (texts as `splitIntoWordLines` gives them) that begin a text and also stand after the first word of a
+ * text: where none does, and no text begins with a non-word character, no text can hold the start of another and the texts
+ * need no further look. One pass over the lines, then native splits and filters of all the words at once.
  */
-function listOverlappingTexts(foldedTexts: readonly string[], wholeWord: boolean, overlapCheckBudget: OverlapCheckBudget): number[][] {
-  // Arrays indexed by entry, not a Map or Set keyed by number: in the script host a Map keyed by number costs about 0.15 ms an access.
-  const overlappingIndexes: number[][] = [];
-  const link = (first: number, second: number): void => {
-    if (first !== second && foldedTexts[first] !== foldedTexts[second]) {
-      (overlappingIndexes[first] ??= []).push(second);
-      (overlappingIndexes[second] ??= []).push(first);
+function findWordsBeginningAndInsideTexts(lines: readonly string[]): WordsBeginningAndInsideTexts {
+  const firstWords = new Set<string>();
+  const partsAfterFirstWord: string[] = [];
+  let hasNonWordStart = false;
+  for (const line of lines) {
+    const space = line.indexOf(' ');
+    firstWords.add(space < 0 ? line : line.slice(0, space));
+    if (space >= 0) {
+      partsAfterFirstWord.push(line.slice(space + 1));
+      hasNonWordStart = hasNonWordStart || space === 0;
     }
-  };
-  // The texts to look at closely, with the places where another text can start inside them and the offsets where one can end.
-  const candidates: Array<{ index: number; starts: StartInText[]; ends: number[] }> = [];
-  const listExactBoundaries = (index: number): void => {
-    const starts: StartInText[] = [];
-    const ends: number[] = [];
-    let offset = 0;
-    let previousIsWord = false;
-    for (const character of foldedTexts[index]) {
-      const isWord = isWordCharacter(character);
-      if (offset > 0) {
-        const isBoundary = isWord !== previousIsWord;
-        if (isBoundary || (!wholeWord && !isWord)) {
-          starts.push({ offset, firstWordLength: 0 });
-        }
-        if (isBoundary || (!wholeWord && !previousIsWord)) {
-          ends.push(offset);
-        }
-      }
-      previousIsWord = isWord;
-      offset += character.length;
-    }
-    if (starts.length > 0) {
-      candidates.push({ index, starts, ends });
-    }
-  };
-  const lines = wholeWord ? foldedTexts.join('\n').replace(NOT_ASCII_WORD_OR_SPACE, ' ').split('\n') : [];
-  const firstWordLengths: number[] = [];
-  const isSplitIntoWords = wholeWord && lines.length === foldedTexts.length;
-  if (!isSplitIntoWords) {
-    foldedTexts.forEach((text, index) => listExactBoundaries(index));
-  } else {
-    const firstWords = new Set<string>();
-    const wordsByIndex: string[][] = [];
-    lines.forEach((line, index) => {
-      const space = line.indexOf(' ');
-      if (space < 0) {
-        firstWords.add(line);
-        firstWordLengths[index] = line.length;
-      } else {
-        const words = line.split(' ');
-        firstWords.add(words[0]);
-        firstWordLengths[index] = space;
-        wordsByIndex[index] = words;
-      }
-    });
-    const startsAfterNonWord = firstWords.has('');
-    wordsByIndex.forEach((words, index) => {
-      let hasWordThatBeginsText = startsAfterNonWord;
-      for (let wordIndex = 1; wordIndex < words.length && !hasWordThatBeginsText; wordIndex++) {
-        hasWordThatBeginsText = firstWords.has(words[wordIndex]);
-      }
-      if (!hasWordThatBeginsText) {
-        return;
-      }
-      const starts: StartInText[] = [];
-      const ends: number[] = [];
-      let offset = 0;
-      for (const word of words) {
-        if (word.length > 0) {
-          if (offset > 0) {
-            ends.push(offset);
-            if (firstWords.has(word)) {
-              starts.push({ offset, firstWordLength: word.length });
-            }
-          }
-          ends.push(offset + word.length);
-          if (startsAfterNonWord && offset + word.length < lines[index].length) {
-            starts.push({ offset: offset + word.length, firstWordLength: 0 });
-          }
-        }
-        offset += word.length + 1;
-      }
-      if (starts.length > 0) {
-        candidates.push({ index, starts, ends });
-      }
-    });
   }
-  if (candidates.length === 0 || candidates.length > overlapCheckBudget.textsLeft) {
-    return overlappingIndexes;
-  }
-  overlapCheckBudget.textsLeft -= candidates.length;
-  const sortKeyOf = (text: string, firstWordLength: number): string => (isSplitIntoWords ? `${text.slice(0, firstWordLength)}\0${text.slice(firstWordLength)}` : text);
-  const indexesByKey = new Map<string, number[]>();
-  const indexesByText = new Map<string, number[]>();
-  const addIndex = (indexesByString: Map<string, number[]>, string: string, index: number): void => {
-    const indexes = indexesByString.get(string);
-    if (indexes === undefined) {
-      indexesByString.set(string, [index]);
+  firstWords.delete('');
+  const wordsAfterFirstWord = partsAfterFirstWord.join(' ').split(' ');
+  return { words: [...new Set(wordsAfterFirstWord.filter(firstWords.has, firstWords))], hasNonWordStart };
+}
+
+/** The entries of `foldedTexts` by what the texts begin with (`lines`, the texts as `splitIntoWordLines` gives them, are null when the whole-word rule does not apply: every entry is then a candidate). */
+function groupEntriesByStart(foldedTexts: readonly string[], lines: readonly string[] | null, hitWords: readonly string[]): EntriesByStart {
+  const entriesByKey = new Map<string, number[]>();
+  const entriesThatMayHoldStarts: number[] = [];
+  const nonWordStartCharacters: string[] = [];
+  for (let index = 0; index < foldedTexts.length; index++) {
+    if (lines === null) {
+      entriesThatMayHoldStarts.push(index);
+      continue;
+    }
+    const line = lines[index];
+    const space = line.indexOf(' ');
+    const key = space < 0 ? line : space > 0 ? line.slice(0, space) : (characterAt(foldedTexts[index], 0) as string);
+    if (space >= 0) {
+      entriesThatMayHoldStarts.push(index);
+    }
+    if (space === 0 && !nonWordStartCharacters.includes(key)) {
+      nonWordStartCharacters.push(key);
+    }
+    const entries = entriesByKey.get(key);
+    if (entries === undefined) {
+      entriesByKey.set(key, [index]);
     } else {
-      indexes.push(index);
-    }
-  };
-  foldedTexts.forEach((text, index) => {
-    addIndex(indexesByKey, sortKeyOf(text, firstWordLengths[index]), index);
-    addIndex(indexesByText, text, index);
-  });
-  const sortedKeys = [...indexesByKey.keys()].sort();
-  const longestTextLength = foldedTexts.reduce((longest, text) => Math.max(longest, text.length), 0);
-  for (const { index, starts, ends } of candidates) {
-    const text = foldedTexts[index];
-    const endsWithWordCharacter = isWordCharacter(characterBefore(text, text.length));
-    for (const { offset: start, firstWordLength } of starts) {
-      const tail = text.slice(start);
-      const tailKey = sortKeyOf(tail, firstWordLength);
-      let low = 0;
-      let high = sortedKeys.length;
-      while (low < high) {
-        const middle = (low + high) >> 1;
-        if (sortedKeys[middle] < tailKey) {
-          low = middle + 1;
-        } else {
-          high = middle;
-        }
-      }
-      for (let position = low; position < sortedKeys.length && sortedKeys[position].startsWith(tailKey); position++) {
-        for (const other of indexesByKey.get(sortedKeys[position]) as number[]) {
-          const continuesWithWord = foldedTexts[other].length > tail.length && isWordCharacter(characterAt(foldedTexts[other], tail.length));
-          if (!(endsWithWordCharacter && continuesWithWord)) {
-            link(index, other);
-          }
-        }
-      }
-      for (const end of ends) {
-        if (end > start && end - start <= longestTextLength) {
-          indexesByText.get(text.slice(start, end))?.forEach((other) => link(index, other));
-        }
-      }
+      entries.push(index);
     }
   }
-  return overlappingIndexes;
+  const hasPatterns = entriesThatMayHoldStarts.length >= MIN_TEXTS_FOR_PATTERNS;
+  return {
+    entriesByKey,
+    entriesThatMayHoldStarts,
+    hasNonWordStart: nonWordStartCharacters.length > 0,
+    nonWordStartPattern: hasPatterns ? createCharacterClassPattern(nonWordStartCharacters) : null,
+    hitWordPattern: hasPatterns && hitWords.length > 0 && hitWords.length <= MAX_WORDS_IN_HIT_PATTERN ? new RegExp(` (?:${hitWords.join('|')})(?= |$)`) : null,
+  };
+}
+
+/** Adds a start at `offset` to `starts` when `entriesThere` (the entries whose texts begin there, if any) holds an entry of another text than `index`'s. */
+function addStartIfAnotherTextBeginsThere(starts: StartInText[], firstEndIndex: number, offset: number, entriesThere: number[] | undefined, index: number): void {
+  if (entriesThere !== undefined && (entriesThere.length > 1 || entriesThere[0] !== index)) {
+    starts.push({ offset, entriesThere, firstEndIndex });
+  }
 }
 
 /**
- * Packs entries into queries of one case class like `packEntries` (longest first, up to the 1 KiB limit), but so that
- * no two texts that can overlap in a document (`listOverlappingTexts`) share a query: a match of a text that is later
- * dropped for overlapping a match of another query then never consumes text that another entry would have matched.
- * An entry with no such partner goes where `packEntries` would put it; one with partners goes in the first query that
- * holds none of them and has room, or in a query of its own. Every query keeps its entries longest first.
+ * The places of a whole-word text where another text can start strictly inside it: where a word begins that is the
+ * first word of another text, and where a non-word character follows a word and begins another text. The words are
+ * those of `line`, the text with every non-word character a space. Splitting and filtering the words of a text take
+ * a unit of work for each, and the text is walked word by word, at `WALK_WORK` for each, only when one of them can begin another text.
  */
-function packEntriesWithoutOverlap(entries: readonly QueryEntry[], caseSensitive: boolean, wholeWord: boolean, overlapCheckBudget: OverlapCheckBudget): TermQuery[] {
-  const overlappingIndexes = listOverlappingTexts(entries.map(({ foldedSpelling }) => foldedSpelling), wholeWord, overlapCheckBudget);
-  // Longest first, in dictionary order among the same length: a bucket for each length, as a comparison sort of thousands is slow in the script host.
+function findWordPlaces(index: number, text: string, line: string, entriesByStart: EntriesByStart, overlapCheckBudget: OverlapCheckBudget): TextPlaces | null {
+  const { entriesByKey, hasNonWordStart, nonWordStartPattern, hitWordPattern } = entriesByStart;
+  const mayHoldNonWordStart = hasNonWordStart && (nonWordStartPattern === null || nonWordStartPattern.test(text));
+  overlapCheckBudget.workLeft -= 1;
+  if (hitWordPattern !== null && !hitWordPattern.test(line.slice(line.indexOf(' '))) && !mayHoldNonWordStart) {
+    return null;
+  }
+  const words = line.split(' ');
+  overlapCheckBudget.workLeft -= WORD_WORK * words.length;
+  if (!hasWordThatBeginsAnotherText(index, words, entriesByKey) && !mayHoldNonWordStart) {
+    return null;
+  }
+  overlapCheckBudget.workLeft -= WALK_WORK * words.length;
+  return walkWords(index, text, words, entriesByStart);
+}
+
+/**
+ * Whether one of `words` of the text of entry `index` begins a text other than that entry's: the first word of the text,
+ * unless the text begins with a non-word character, is one of the words that begin a text, so another one, or the same
+ * again, is what the text is walked for.
+ */
+function hasWordThatBeginsAnotherText(index: number, words: readonly string[], entriesByKey: ReadonlyMap<string, number[]>): boolean {
+  const wordsThatBeginTexts = words.filter(entriesByKey.has, entriesByKey);
+  return wordsThatBeginTexts.length > (words[0] === '' ? 0 : 1) && [...new Set(wordsThatBeginTexts)].some((word) => {
+    const entriesThere = entriesByKey.get(word) as number[];
+    return entriesThere.length > 1 || entriesThere[0] !== index;
+  });
+}
+
+/** The places where other texts can start in a text, from its `words` (the text with every non-word character a space, split), and the places where a text found inside it can end. */
+function walkWords(index: number, text: string, words: readonly string[], { entriesByKey, hasNonWordStart }: EntriesByStart): TextPlaces {
+  const starts: StartInText[] = [];
+  const boundaries: number[] = [];
+  let offset = 0;
+  for (const word of words) {
+    if (word.length > 0) {
+      const end = offset + word.length;
+      if (offset > 0) {
+        boundaries.push(offset);
+        addStartIfAnotherTextBeginsThere(starts, boundaries.length, offset, entriesByKey.get(word), index);
+      }
+      boundaries.push(end);
+      if (hasNonWordStart && end < text.length) {
+        addStartIfAnotherTextBeginsThere(starts, boundaries.length, end, entriesByKey.get(characterAt(text, end) as string), index);
+      }
+    }
+    offset += word.length + 1;
+  }
+  if (boundaries[boundaries.length - 1] !== text.length) {
+    boundaries.push(text.length);
+  }
+  return { starts, boundaries };
+}
+
+/** Records that entry `first` and entry `second` overlap, both ways, unless they hold one text. */
+function linkEntries(search: OverlapSearch, first: number, second: number): void {
+  const { foldedTexts, conflicts, lastLinkedFrom } = search;
+  if (lastLinkedFrom[second] === first || foldedTexts[first] === foldedTexts[second]) {
+    return;
+  }
+  lastLinkedFrom[second] = first;
+  search.overlapCheckBudget.workLeft -= LINK_WORK;
+  conflicts.hasOverlaps = true;
+  (conflicts.overlappingIndexes[first] ??= []).push(second);
+  (conflicts.overlappingIndexes[second] ??= []).push(first);
+}
+
+/** The entries by text. */
+function getEntriesByText(search: OverlapSearch): Map<string, number[]> {
+  if (search.entriesByText === null) {
+    const entriesByText = new Map<string, number[]>();
+    search.foldedTexts.forEach((text, index) => {
+      const entries = entriesByText.get(text);
+      if (entries === undefined) {
+        entriesByText.set(text, [index]);
+      } else {
+        entries.push(index);
+      }
+    });
+    search.entriesByText = entriesByText;
+  }
+  return search.entriesByText;
+}
+
+/**
+ * The entries whose texts lie within the rest of the text of entry `index` from `start.offset`, and end where a text can
+ * end (`canTextEndAt`). Looked for by trying each entry that begins there, or, when those outnumber the places where a text
+ * can end in the rest, by looking up the slice up to each of those places. Each try or lookup takes `PROBE_WORK` units.
+ */
+function listEntriesWithinRest(index: number, start: StartInText, boundaries: readonly number[] | null, search: OverlapSearch): number[] {
+  const { foldedTexts, overlapCheckBudget } = search;
+  const text = foldedTexts[index];
+  const { offset, entriesThere } = start;
+  if (boundaries !== null && entriesThere.length > boundaries.length - start.firstEndIndex) {
+    const found: number[] = [];
+    overlapCheckBudget.workLeft -= PROBE_WORK * (boundaries.length - start.firstEndIndex);
+    for (let boundaryIndex = start.firstEndIndex; boundaryIndex < boundaries.length; boundaryIndex++) {
+      found.push(...(getEntriesByText(search).get(text.slice(offset, boundaries[boundaryIndex])) ?? []));
+    }
+    return found;
+  }
+  overlapCheckBudget.workLeft -= PROBE_WORK * entriesThere.length;
+  const restLength = text.length - offset;
+  return entriesThere.filter((other) => foldedTexts[other].length <= restLength && text.startsWith(foldedTexts[other], offset) && canTextEndAt(text, offset + foldedTexts[other].length, search.wholeWord));
+}
+
+/**
+ * The sides for the texts that begin with `rest` and continue beyond it, made once for every text that ends with `rest`:
+ * the entries of `entriesThere` whose texts are longer than `rest` and begin with it (not when `rest` ends in a word
+ * character and the text goes on with one: a text ends at a word boundary, so no word character can follow it). Each
+ * entry of `entriesThere` takes `PROBE_WORK` units, once for each rest. Null when there is none.
+ */
+function findExtendingSides(rest: string, entriesThere: readonly number[], search: OverlapSearch): ExtendingSides | null {
+  const known = search.extendingSidesByRest.get(rest);
+  if (known !== undefined) {
+    return known;
+  }
+  const { foldedTexts, conflicts } = search;
+  search.overlapCheckBudget.workLeft -= PROBE_WORK * entriesThere.length;
+  const endsWithWordCharacter = isWordCharacter(characterBefore(rest, rest.length));
+  const extendingIndexes = entriesThere.filter((other) => {
+    const otherText = foldedTexts[other];
+    return otherText.length > rest.length && otherText.startsWith(rest) && !(endsWithWordCharacter && isWordCharacterAt(otherText, rest.length));
+  });
+  let sides: ExtendingSides | null = null;
+  if (extendingIndexes.length > 0) {
+    sides = { owners: { indexes: [], queryIndexes: [], hasMemberInQuery: [] }, extending: { indexes: extendingIndexes, queryIndexes: [], hasMemberInQuery: [] } };
+    for (const other of extendingIndexes) {
+      (conflicts.ownSides[other] ??= []).push(sides.extending);
+      (conflicts.facingSides[other] ??= []).push(sides.owners);
+    }
+  }
+  search.extendingSidesByRest.set(rest, sides);
+  return sides;
+}
+
+/** Records the overlaps of the text of entry `index` that start at `start`: the entries within the rest of the text one by one, and the entries that extend beyond the rest as sides. */
+function recordOverlapsStartingAt(index: number, start: StartInText, boundaries: readonly number[] | null, search: OverlapSearch): void {
+  const { conflicts, overlapCheckBudget } = search;
+  overlapCheckBudget.workLeft -= START_WORK;
+  for (const other of listEntriesWithinRest(index, start, boundaries, search)) {
+    linkEntries(search, index, other);
+  }
+  const sides = findExtendingSides(search.foldedTexts[index].slice(start.offset), start.entriesThere, search);
+  if (sides !== null) {
+    overlapCheckBudget.workLeft -= LINK_WORK;
+    conflicts.hasOverlaps = true;
+    sides.owners.indexes.push(index);
+    (conflicts.ownSides[index] ??= []).push(sides.owners);
+    (conflicts.facingSides[index] ??= []).push(sides.extending);
+  }
+}
+
+/**
+ * The overlaps of the texts of a group of entries: the texts that a regex alternation must not hold together. A text
+ * can start strictly inside another one (in a document where both are matched, `wholeWord`: at word boundaries; otherwise
+ * a text also starts, or ends, at a non-word character, as a replacement with a non-word edge carries a `\b` only at a
+ * word-character edge) and be within it or continue beyond it. Of two such texts in one query, the earlier match consumes
+ * the start of the other, and when that match is later dropped (it overlaps a match of another query) the other is lost,
+ * though it is real. Texts that only share a start (one a prefix of the other) are no pair: the longer is tried first, and
+ * a match that drops it overlaps the shorter too. A text overlapping itself (`Go Go`) is no pair, however much its own
+ * occurrences consume each other (a limit in the README: no query can find both, and a spelling inside the lost one may be
+ * proposed), and neither are two entries of one text (a spelling and its case variant of one row): where one matches the
+ * other does too, and is dropped with it.
+ * The work is bounded, because the script host is slow (an operation costs about 5 to 40 µs) and a dictionary can hold
+ * millions of pairs: every word looked at, every entry looked at and every pair found takes units from
+ * `overlapCheckBudget`, and with none left the texts not yet looked at have no overlaps (those found stand), so the
+ * caller packs them as `packEntries` does. A whole-word text is looked at closely only where a word begins that is the
+ * first word of another text (`findWordPlaces`; the words are found with a native split of all the texts at once,
+ * `splitIntoWordLines`), so a dictionary in which no text holds the start of another costs a native split and filter
+ * of each text. A query that is not whole-word looks at every other text from every place of a text where one can start.
+ * The texts that begin with the rest of one text are the same for every text that ends with that rest
+ * (`findExtendingSides`), so they are kept once, not as a pair with each of them.
+ */
+function listOverlappingTexts(foldedTexts: readonly string[], wholeWord: boolean, overlapCheckBudget: OverlapCheckBudget): OverlapConflicts {
+  // Arrays indexed by entry, not a Map or Set keyed by number: in the script host a Map keyed by number costs about 0.15 ms an access.
+  const conflicts: OverlapConflicts = { hasOverlaps: false, overlappingIndexes: [], ownSides: [], facingSides: [] };
+  const joinedTexts = foldedTexts.join('\n');
+  overlapCheckBudget.workLeft -= Math.ceil(joinedTexts.length / CHARACTERS_SCANNED_PER_WORK);
+  const wordText = wholeWord && overlapCheckBudget.workLeft > 0 ? replaceNonWordCharactersWithSpaces(joinedTexts) : null;
+  // Every text one word (no space left in the words' text): none holds the start of another, and no entry needs a look.
+  if (overlapCheckBudget.workLeft <= 0 || (wordText !== null && !wordText.includes(' '))) {
+    return conflicts;
+  }
+  overlapCheckBudget.workLeft -= ENTRY_SCAN_WORK * foldedTexts.length;
+  const lines = wordText === null ? null : splitIntoWordLines(wordText, foldedTexts.length);
+  const wordsInside = lines === null ? null : findWordsBeginningAndInsideTexts(lines);
+  if (wordsInside !== null && wordsInside.words.length === 0 && !wordsInside.hasNonWordStart) {
+    return conflicts;
+  }
+  overlapCheckBudget.workLeft -= foldedTexts.length;
+  const entriesByStart = groupEntriesByStart(foldedTexts, lines, wordsInside?.words ?? []);
+  const allEntries = lines === null ? entriesByStart.entriesThatMayHoldStarts : [];
+  const search: OverlapSearch = { foldedTexts, wholeWord, conflicts, overlapCheckBudget, extendingSidesByRest: new Map(), lastLinkedFrom: [], entriesByText: null };
+  for (const index of entriesByStart.entriesThatMayHoldStarts) {
+    if (overlapCheckBudget.workLeft <= 0) {
+      break;
+    }
+    const places: TextPlaces | null = lines === null
+      ? { starts: listStartOffsetsInside(foldedTexts[index], wholeWord).map((offset) => ({ offset, entriesThere: allEntries, firstEndIndex: 0 })), boundaries: null }
+      : findWordPlaces(index, foldedTexts[index], lines[index], entriesByStart, overlapCheckBudget);
+    for (const start of places?.starts ?? []) {
+      if (overlapCheckBudget.workLeft <= 0) {
+        break;
+      }
+      recordOverlapsStartingAt(index, start, places?.boundaries ?? null, search);
+    }
+  }
+  return conflicts;
+}
+
+/** The queries (by index) that hold an entry of `overlapping` (placed entries by `queryIndexByEntry`) or a member of one of `facingSides`: an entry that overlaps them must not go there. */
+function listBlockedQueries(overlapping: readonly number[], facingSides: readonly OverlapSide[], queryIndexByEntry: readonly number[]): boolean[] {
+  const isBlocked: boolean[] = [];
+  for (const other of overlapping) {
+    if (queryIndexByEntry[other] !== undefined) {
+      isBlocked[queryIndexByEntry[other]] = true;
+    }
+  }
+  for (const side of facingSides) {
+    for (const queryIndex of side.queryIndexes) {
+      isBlocked[queryIndex] = true;
+    }
+  }
+  return isBlocked;
+}
+
+/** Records that the query `queryIndex` holds a member of `side`. */
+function addQueryToSide(side: OverlapSide, queryIndex: number): void {
+  if (side.hasMemberInQuery[queryIndex] !== true) {
+    side.hasMemberInQuery[queryIndex] = true;
+    side.queryIndexes.push(queryIndex);
+  }
+}
+
+/** The indexes of `entries`, the longest first and in dictionary order among the same length: a bucket for each length, as a comparison sort of thousands is slow in the script host. */
+function listEntryIndexesLongestFirst(entries: readonly QueryEntry[]): number[] {
   const indexesByPlainBytes: number[][] = [];
   entries.forEach(({ plainBytes }, index) => {
     (indexesByPlainBytes[plainBytes] ??= []).push(index);
@@ -463,24 +763,33 @@ function packEntriesWithoutOverlap(entries: readonly QueryEntry[], caseSensitive
       order.push(index);
     }
   }
+  return order;
+}
+
+/**
+ * Packs entries into queries of one case class like `packEntries` (longest first, up to the 1 KiB limit), but so that
+ * no two texts that can overlap in a document (`listOverlappingTexts`) share a query: a match of a text that is later
+ * dropped for overlapping a match of another query then never consumes text that another entry would have matched.
+ * An entry with no such partner goes where `packEntries` would put it; one with partners goes in the first query that
+ * holds none of them and has room, or in a query of its own. Every query keeps its entries longest first.
+ */
+function packEntriesWithoutOverlap(entries: readonly QueryEntry[], caseSensitive: boolean, wholeWord: boolean, overlapCheckBudget: OverlapCheckBudget): TermQuery[] {
+  const conflicts = listOverlappingTexts(entries.map(({ foldedSpelling }) => foldedSpelling), wholeWord, overlapCheckBudget);
+  const order = listEntryIndexesLongestFirst(entries);
   const queryEntries: QueryEntry[][] = [];
   const queryBytes: number[] = [];
   const queryIndexByEntry: number[] = [];
   const fits = (queryIndex: number, groupBytes: number): boolean => queryBytes[queryIndex] + 1 + groupBytes <= MAX_QUERY_BYTES;
   for (const index of order) {
     const { groupBytes } = entries[index];
-    const overlapping = overlappingIndexes[index];
+    const overlapping = conflicts.hasOverlaps ? conflicts.overlappingIndexes[index] : undefined;
+    const facingSides = conflicts.hasOverlaps ? conflicts.facingSides[index] : undefined;
     let queryIndex = -1;
-    if (overlapping === undefined) {
+    if (overlapping === undefined && facingSides === undefined) {
       const lastQueryIndex = queryEntries.length - 1;
       queryIndex = lastQueryIndex >= 0 && fits(lastQueryIndex, groupBytes) ? lastQueryIndex : -1;
     } else {
-      const isBlocked: boolean[] = [];
-      for (const other of overlapping) {
-        if (queryIndexByEntry[other] !== undefined) {
-          isBlocked[queryIndexByEntry[other]] = true;
-        }
-      }
+      const isBlocked = listBlockedQueries(overlapping ?? [], facingSides ?? [], queryIndexByEntry);
       for (let candidate = 0; candidate < queryEntries.length && queryIndex < 0; candidate++) {
         queryIndex = isBlocked[candidate] !== true && fits(candidate, groupBytes) ? candidate : -1;
       }
@@ -494,19 +803,22 @@ function packEntriesWithoutOverlap(entries: readonly QueryEntry[], caseSensitive
       queryBytes[queryIndex] += 1 + groupBytes;
     }
     queryIndexByEntry[index] = queryIndex;
+    for (const side of (conflicts.hasOverlaps ? conflicts.ownSides[index] : undefined) ?? []) {
+      addQueryToSide(side, queryIndex);
+    }
   }
   return queryEntries.map((queryGroup) => ({ query: queryGroup.map(({ group }) => group).join('|'), caseSensitive, wholeWord, entries: queryGroup }));
 }
 
 /** The entries of one case class: the spellings of its rows, and (Replace terms) the replacements that are searched as correct text. */
 interface CaseClassEntries {
-  /** The spellings of the rows, except (ignore-case class) those that are their row's replacement up to case. */
+  /** The spellings of the rows, except those that are their row's replacement (up to case in the ignore-case class, exactly in the match-case class). */
   spellingEntries: QueryEntry[];
   /**
    * The correct text, searched in queries without any spelling (see `buildQueries`): in the ignore-case class the
    * spellings that are their row's replacement up to case (`Marknode` for `MarkNode`), which stand for the implicit
-   * spelling of that row, then the replacements of the rows as implicit spellings; in the match-case class the exact
-   * replacements of the rows.
+   * spelling of that row, then the replacements of the rows as implicit spellings; in the match-case class the spellings
+   * that are their row's replacement exactly (an identity row, `Docs` -> `Docs`), then the exact replacements of the rows.
    */
   correctTextEntries: QueryEntry[];
 }
@@ -524,7 +836,10 @@ interface CaseClassEntries {
  * wins the match at that range, and the replacement still shields what it covers. A spelling that is its row's
  * replacement up to case (`Marknode` for `MarkNode`) is entered in its place, as correct text and not as an implicit
  * spelling: its match is the same, and a second entry would only return each occurrence twice. In the match-case class
- * the replacement is exact, and entered only when no row has that text as a spelling. A replacement over the query
+ * the replacement is exact, and entered only when no row has that text as a spelling; a spelling that is its row's
+ * replacement exactly (an identity row) is entered as correct text in the same way, so that the correct text of the class
+ * is searched in queries apart from the spellings, as that of the ignore-case class is (a spelling of another row that
+ * has the text of a replacement stays a spelling, and wins the match at that range). A replacement over the query
  * limit is left out. A replacement with a non-word edge is not entered here: see `buildEdgeReplacementEntries`.
  */
 function buildEntriesOfCaseClass(terms: readonly Term[], caseSensitive: boolean, shieldReplacements: boolean): CaseClassEntries {
@@ -533,7 +848,7 @@ function buildEntriesOfCaseClass(terms: readonly Term[], caseSensitive: boolean,
   const firstTermByKey = new Map<string, Term>();
   const spellingsSeen = new Set<string>();
   const coveredReplacementKeys = new Set<string>();
-  const isSpellingOfReplacement = (term: Term, spelling: string): boolean => shieldReplacements && !caseSensitive && !hasNonWordEdge(term.replacement) && isEqualUpToCase(spelling, term.replacement);
+  const isSpellingOfReplacement = (term: Term, spelling: string): boolean => shieldReplacements && !hasNonWordEdge(term.replacement) && (caseSensitive ? spelling === term.replacement : isEqualUpToCase(spelling, term.replacement));
   const rowsWithoutImplicitSpelling = new Set<Term>();
   const addSpelling = (term: Term, spelling: string): void => {
     const key = caseSensitive ? spelling : spelling.toLowerCase();
@@ -591,7 +906,10 @@ function buildEntriesOfCaseClass(terms: readonly Term[], caseSensitive: boolean,
  * that another entry would have matched, or correct text goes unrecognised and a spelling inside it is changed
  * (`Open Google Docs Editor Pro.`: the `Docs Editor` dropped inside the correct `Google Docs` consumes the `Editor` of
  * the correct `Editor Pro`, and `Pro` is proposed beside it). So the correct text is searched in queries that hold no
- * spelling, and in every query no two texts that can overlap in a document share it (`packEntriesWithoutOverlap`).
+ * spelling (a spelling of a row that is also its replacement, an identity row, is correct text and goes there), and in
+ * every query no two texts that can overlap in a document share it (`packEntriesWithoutOverlap`), as far as the work
+ * budget goes (`OVERLAP_CHECK_WORK_PER_ENTRY`, shared by all the queries of a dictionary: the correct text is looked at
+ * first, then the replacements with a non-word edge, the spellings last).
  * The queries, in this order, which also decides which row wins when two matches have one range (an ignore-case row wins
  * over a match-case row):
  * 1. the spellings of the ignore-case rows, except those that are their row's replacement up to case;
@@ -600,7 +918,8 @@ function buildEntriesOfCaseClass(terms: readonly Term[], caseSensitive: boolean,
  * 3. the replacements of the ignore-case rows with a non-word edge, searched without the whole-word option
  *    (`buildEdgeReplacementEntries`);
  * 4. the spellings of the match-case rows;
- * 5. the exact replacements of the match-case rows, whole-word;
+ * 5. the correct text of the match-case rows, whole-word: the spellings that are their row's replacement exactly and
+ *    the exact replacements;
  * 6. the replacements of the match-case rows with a non-word edge.
  * At one range the earlier query wins, except that a match correct up to case yields (`resolveOverlaps`).
  */
@@ -609,15 +928,17 @@ function buildQueries(terms: readonly Term[], callsBesidesSearches: number, shie
   const matchCase = buildEntriesOfCaseClass(terms, true, shieldReplacements);
   const ignoreCaseEdgeEntries = shieldReplacements ? buildEdgeReplacementEntries(terms, false) : [];
   const matchCaseEdgeEntries = shieldReplacements ? buildEdgeReplacementEntries(terms, true) : [];
-  const overlapCheckBudget = { textsLeft: MAX_TEXTS_CHECKED_FOR_OVERLAP };
-  const queries = [
-    ...packEntriesWithoutOverlap(ignoreCase.spellingEntries, false, true, overlapCheckBudget),
-    ...packEntriesWithoutOverlap(ignoreCase.correctTextEntries, false, true, overlapCheckBudget),
-    ...packEntriesWithoutOverlap(ignoreCaseEdgeEntries, false, false, overlapCheckBudget),
-    ...packEntriesWithoutOverlap(matchCase.spellingEntries, true, true, overlapCheckBudget),
-    ...packEntriesWithoutOverlap(matchCase.correctTextEntries, true, true, overlapCheckBudget),
-    ...packEntriesWithoutOverlap(matchCaseEdgeEntries, true, false, overlapCheckBudget),
-  ];
+  // The groups are packed in the order of the budget, which is not the order of the queries: a pair of correct texts missed
+  // changes correct text, a pair of spellings missed only loses a change.
+  const entryCount = [ignoreCase, matchCase].reduce((count, group) => count + group.spellingEntries.length + group.correctTextEntries.length, ignoreCaseEdgeEntries.length + matchCaseEdgeEntries.length);
+  const overlapCheckBudget = { workLeft: Math.max(MIN_OVERLAP_CHECK_WORK, OVERLAP_CHECK_WORK_PER_ENTRY * entryCount) };
+  const ignoreCaseCorrectText = packEntriesWithoutOverlap(ignoreCase.correctTextEntries, false, true, overlapCheckBudget);
+  const matchCaseCorrectText = packEntriesWithoutOverlap(matchCase.correctTextEntries, true, true, overlapCheckBudget);
+  const ignoreCaseEdgeQueries = packEntriesWithoutOverlap(ignoreCaseEdgeEntries, false, false, overlapCheckBudget);
+  const matchCaseEdgeQueries = packEntriesWithoutOverlap(matchCaseEdgeEntries, true, false, overlapCheckBudget);
+  const ignoreCaseSpellings = packEntriesWithoutOverlap(ignoreCase.spellingEntries, false, true, overlapCheckBudget);
+  const matchCaseSpellings = packEntriesWithoutOverlap(matchCase.spellingEntries, true, true, overlapCheckBudget);
+  const queries = [...ignoreCaseSpellings, ...ignoreCaseCorrectText, ...ignoreCaseEdgeQueries, ...matchCaseSpellings, ...matchCaseCorrectText, ...matchCaseEdgeQueries];
   const maxSearches = MAX_OPERATION_CALLS - callsBesidesSearches;
   if (queries.length > maxSearches) {
     throw new Error(`The dictionary data/terms.md needs ${queries.length} searches, but a run can make at most ${maxSearches} (${callsBesidesSearches === 1 ? 'one more operation is' : `${callsBesidesSearches} more operations are`} needed to show and apply the changes); remove some spellings`);
@@ -751,22 +1072,14 @@ function createStartsInsideAndEndsBeyondCheck(searchedSpellings: readonly Search
     if (known !== undefined) {
       return known;
     }
-    let found = false;
-    let offset = 0;
-    let previousIsWord = false;
-    for (const character of text) {
-      const isWord = isWordCharacter(character);
-      const isBoundary = isWord !== previousIsWord;
-      if (offset > 0 && !found && (isBoundary || !isWord)) {
-        const tail = text.slice(offset);
-        const foldedTail = tail.toLowerCase();
-        // A spelling that begins with a non-word character needs no boundary before it.
-        found = (isBoundary && (hasLongerTextWithPrefix(exactWholeWord, tail) || hasLongerTextWithPrefix(foldedWholeWord, foldedTail)))
-          || hasLongerTextWithPrefix(exactEdge, tail) || hasLongerTextWithPrefix(foldedEdge, foldedTail);
-      }
-      previousIsWord = isWord;
-      offset += character.length;
-    }
+    // A spelling that begins with a non-word character needs no boundary before it.
+    const found = listStartOffsetsInside(text, true).some((offset) => {
+      const tail = text.slice(offset);
+      return hasLongerTextWithPrefix(exactWholeWord, tail) || hasLongerTextWithPrefix(foldedWholeWord, tail.toLowerCase());
+    }) || listStartOffsetsInside(text, false).some((offset) => {
+      const tail = text.slice(offset);
+      return hasLongerTextWithPrefix(exactEdge, tail) || hasLongerTextWithPrefix(foldedEdge, tail.toLowerCase());
+    });
     resultsByText.set(text, found);
     return found;
   };
@@ -986,16 +1299,28 @@ function resolveOverlaps(found: readonly FoundMatch[]): FoundMatch[] {
   return kept;
 }
 
+/**
+ * True when the character that starts at `index` of `text` is a word character; false at the end of `text`. ASCII
+ * without a regex (the script host is slow at one per character): letters, digits and `_`, as the Unicode classes of
+ * `getWordCharacterPattern`.
+ */
+function isWordCharacterAt(text: string, index: number): boolean {
+  const code = text.charCodeAt(index);
+  if (code < 128) {
+    return (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 95;
+  }
+  return isWordCharacter(characterAt(text, index));
+}
+
 function isWordCharacter(character: string | undefined): boolean {
   if (character === undefined) {
     return false;
   }
-  // ASCII without a regex (the script host is slow at one per character): letters, digits and `_`, as the Unicode classes below.
   const code = character.charCodeAt(0);
   if (code < 128) {
     return (code >= 48 && code <= 57) || (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 95;
   }
-  return /[\p{Alphabetic}\p{M}\p{Nd}\p{Pc}\p{Join_Control}]/u.test(character);
+  return getWordCharacterPattern().test(character);
 }
 
 function characterBefore(text: string, index: number): string | undefined {
@@ -1328,6 +1653,10 @@ function searchAgainWithoutCorrectText({ doc, node, startedAtMs, firstRuns, quer
       break;
     }
     const group = buildSecondPassGroup(firstRun.query, startsInsideAndEndsBeyond);
+    // Nothing left out and the first-pass limit already the largest: the same query again would return the same matches.
+    if (group.excludedTexts.size === 0 && firstRun.limit >= MAX_MATCHES) {
+      continue;
+    }
     if (callsMade + group.queries.length + REPLACE_CALLS_BESIDES_SEARCHES > MAX_OPERATION_CALLS) {
       stopReason = stopReason ?? 'calls';
       continue;
