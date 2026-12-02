@@ -8,6 +8,7 @@ var FIRST_SEARCH_LIMIT = 48;
 var SEARCH_LIMIT_MIN_STEP = 16;
 var SEARCH_TARGET_MARGIN = 1.5;
 var RESERVED_SEARCH_ROUNDS = 2;
+var MAX_TEXTS_CHECKED_FOR_OVERLAP = 500;
 var MISSING_TABLE_MESSAGE = "The dictionary data/terms.md has no table with Find and Replace with columns";
 function findColumnKey(row, columnName) {
   return Object.keys(row).find((header) => header.trim().toLowerCase() === columnName.toLowerCase());
@@ -61,19 +62,20 @@ function describeSpelling(spelling) {
   const characters = [...spelling];
   return characters.length > 60 ? `${characters.slice(0, 60).join("")}...` : spelling;
 }
-function buildPlainEntry(term, spelling, isImplicitReplacement) {
+function buildPlainEntry(term, spelling, foldedSpelling, isImplicitReplacement) {
   const group = `(${escapeForRustRegex(spelling)})`;
-  return { term, spelling, group, plainBytes: utf8Length(group), isImplicitReplacement };
+  const groupBytes = utf8Length(group);
+  return { term, spelling, group, plainBytes: groupBytes, groupBytes, foldedSpelling, isImplicitReplacement };
 }
 function hasNonWordEdge(text) {
   const characters = [...text];
   return !isWordCharacter(characters[0]) || !isWordCharacter(characters[characters.length - 1]);
 }
-function buildEdgeReplacementEntry(term, isImplicitReplacement) {
+function buildEdgeReplacementEntry(term, foldedSpelling, isImplicitReplacement) {
   const characters = [...term.replacement];
   const escaped = escapeForRustRegex(term.replacement);
   const group = `(${isWordCharacter(characters[0]) ? "\\b" : ""}${escaped}${isWordCharacter(characters[characters.length - 1]) ? "\\b" : ""})`;
-  return { term, spelling: term.replacement, group, plainBytes: utf8Length(`(${escaped})`), isImplicitReplacement };
+  return { term, spelling: term.replacement, group, plainBytes: utf8Length(`(${escaped})`), groupBytes: utf8Length(group), foldedSpelling, isImplicitReplacement };
 }
 function buildEdgeReplacementEntries(terms, caseSensitive) {
   const entries = [];
@@ -82,47 +84,208 @@ function buildEdgeReplacementEntries(terms, caseSensitive) {
     const key = caseSensitive ? term.replacement : term.replacement.toLowerCase();
     if (term.matchCase === caseSensitive && hasNonWordEdge(term.replacement) && !keysSeen.has(key)) {
       keysSeen.add(key);
-      const entry = buildEdgeReplacementEntry(term, !caseSensitive);
-      if (utf8Length(entry.group) <= MAX_QUERY_BYTES) {
+      const entry = buildEdgeReplacementEntry(term, key, !caseSensitive);
+      if (entry.groupBytes <= MAX_QUERY_BYTES) {
         entries.push(entry);
       }
     }
   }
   return entries;
 }
-function packEntries(entries, caseSensitive, wholeWord) {
-  const queries = [];
-  const sorted = [...entries].sort((a, b) => b.plainBytes - a.plainBytes);
-  let current = [];
-  let currentBytes = 0;
-  const flush = () => {
-    if (current.length > 0) {
-      queries.push({ query: current.map(({ group }) => group).join("|"), caseSensitive, wholeWord, entries: current });
+var NOT_ASCII_WORD_OR_SPACE = /[^A-Za-z0-9_ \n]/g;
+function listOverlappingTexts(foldedTexts, wholeWord, overlapCheckBudget) {
+  const overlappingIndexes = [];
+  const link = (first, second) => {
+    if (first !== second && foldedTexts[first] !== foldedTexts[second]) {
+      (overlappingIndexes[first] ??= []).push(second);
+      (overlappingIndexes[second] ??= []).push(first);
     }
-    current = [];
-    currentBytes = 0;
   };
-  for (const entry of sorted) {
-    const groupBytes = utf8Length(entry.group);
-    if (current.length > 0 && currentBytes + 1 + groupBytes > MAX_QUERY_BYTES) {
-      flush();
+  const candidates = [];
+  const listExactBoundaries = (index) => {
+    const starts = [];
+    const ends = [];
+    let offset = 0;
+    let previousIsWord = false;
+    for (const character of foldedTexts[index]) {
+      const isWord = isWordCharacter(character);
+      if (offset > 0) {
+        const isBoundary = isWord !== previousIsWord;
+        if (isBoundary || !wholeWord && !isWord) {
+          starts.push({ offset, firstWordLength: 0 });
+        }
+        if (isBoundary || !wholeWord && !previousIsWord) {
+          ends.push(offset);
+        }
+      }
+      previousIsWord = isWord;
+      offset += character.length;
     }
-    currentBytes += (current.length === 0 ? 0 : 1) + groupBytes;
-    current.push(entry);
+    if (starts.length > 0) {
+      candidates.push({ index, starts, ends });
+    }
+  };
+  const lines = wholeWord ? foldedTexts.join("\n").replace(NOT_ASCII_WORD_OR_SPACE, " ").split("\n") : [];
+  const firstWordLengths = [];
+  const isSplitIntoWords = wholeWord && lines.length === foldedTexts.length;
+  if (!isSplitIntoWords) {
+    foldedTexts.forEach((text, index) => listExactBoundaries(index));
+  } else {
+    const firstWords = /* @__PURE__ */ new Set();
+    const wordsByIndex = [];
+    lines.forEach((line, index) => {
+      const space = line.indexOf(" ");
+      if (space < 0) {
+        firstWords.add(line);
+        firstWordLengths[index] = line.length;
+      } else {
+        const words = line.split(" ");
+        firstWords.add(words[0]);
+        firstWordLengths[index] = space;
+        wordsByIndex[index] = words;
+      }
+    });
+    const startsAfterNonWord = firstWords.has("");
+    wordsByIndex.forEach((words, index) => {
+      let hasWordThatBeginsText = startsAfterNonWord;
+      for (let wordIndex = 1; wordIndex < words.length && !hasWordThatBeginsText; wordIndex++) {
+        hasWordThatBeginsText = firstWords.has(words[wordIndex]);
+      }
+      if (!hasWordThatBeginsText) {
+        return;
+      }
+      const starts = [];
+      const ends = [];
+      let offset = 0;
+      for (const word of words) {
+        if (word.length > 0) {
+          if (offset > 0) {
+            ends.push(offset);
+            if (firstWords.has(word)) {
+              starts.push({ offset, firstWordLength: word.length });
+            }
+          }
+          ends.push(offset + word.length);
+          if (startsAfterNonWord && offset + word.length < lines[index].length) {
+            starts.push({ offset: offset + word.length, firstWordLength: 0 });
+          }
+        }
+        offset += word.length + 1;
+      }
+      if (starts.length > 0) {
+        candidates.push({ index, starts, ends });
+      }
+    });
   }
-  flush();
-  return queries;
+  if (candidates.length === 0 || candidates.length > overlapCheckBudget.textsLeft) {
+    return overlappingIndexes;
+  }
+  overlapCheckBudget.textsLeft -= candidates.length;
+  const sortKeyOf = (text, firstWordLength) => isSplitIntoWords ? `${text.slice(0, firstWordLength)}\0${text.slice(firstWordLength)}` : text;
+  const indexesByKey = /* @__PURE__ */ new Map();
+  const indexesByText = /* @__PURE__ */ new Map();
+  const addIndex = (indexesByString, string, index) => {
+    const indexes = indexesByString.get(string);
+    if (indexes === void 0) {
+      indexesByString.set(string, [index]);
+    } else {
+      indexes.push(index);
+    }
+  };
+  foldedTexts.forEach((text, index) => {
+    addIndex(indexesByKey, sortKeyOf(text, firstWordLengths[index]), index);
+    addIndex(indexesByText, text, index);
+  });
+  const sortedKeys = [...indexesByKey.keys()].sort();
+  const longestTextLength = foldedTexts.reduce((longest, text) => Math.max(longest, text.length), 0);
+  for (const { index, starts, ends } of candidates) {
+    const text = foldedTexts[index];
+    const endsWithWordCharacter = isWordCharacter(characterBefore(text, text.length));
+    for (const { offset: start, firstWordLength } of starts) {
+      const tail = text.slice(start);
+      const tailKey = sortKeyOf(tail, firstWordLength);
+      let low = 0;
+      let high = sortedKeys.length;
+      while (low < high) {
+        const middle = low + high >> 1;
+        if (sortedKeys[middle] < tailKey) {
+          low = middle + 1;
+        } else {
+          high = middle;
+        }
+      }
+      for (let position = low; position < sortedKeys.length && sortedKeys[position].startsWith(tailKey); position++) {
+        for (const other of indexesByKey.get(sortedKeys[position])) {
+          const continuesWithWord = foldedTexts[other].length > tail.length && isWordCharacter(characterAt(foldedTexts[other], tail.length));
+          if (!(endsWithWordCharacter && continuesWithWord)) {
+            link(index, other);
+          }
+        }
+      }
+      for (const end of ends) {
+        if (end > start && end - start <= longestTextLength) {
+          indexesByText.get(text.slice(start, end))?.forEach((other) => link(index, other));
+        }
+      }
+    }
+  }
+  return overlappingIndexes;
+}
+function packEntriesWithoutOverlap(entries, caseSensitive, wholeWord, overlapCheckBudget) {
+  const overlappingIndexes = listOverlappingTexts(entries.map(({ foldedSpelling }) => foldedSpelling), wholeWord, overlapCheckBudget);
+  const indexesByPlainBytes = [];
+  entries.forEach(({ plainBytes }, index) => {
+    (indexesByPlainBytes[plainBytes] ??= []).push(index);
+  });
+  const order = [];
+  for (let plainBytes = indexesByPlainBytes.length - 1; plainBytes >= 0; plainBytes--) {
+    for (const index of indexesByPlainBytes[plainBytes] ?? []) {
+      order.push(index);
+    }
+  }
+  const queryEntries = [];
+  const queryBytes = [];
+  const queryIndexByEntry = [];
+  const fits = (queryIndex, groupBytes) => queryBytes[queryIndex] + 1 + groupBytes <= MAX_QUERY_BYTES;
+  for (const index of order) {
+    const { groupBytes } = entries[index];
+    const overlapping = overlappingIndexes[index];
+    let queryIndex = -1;
+    if (overlapping === void 0) {
+      const lastQueryIndex = queryEntries.length - 1;
+      queryIndex = lastQueryIndex >= 0 && fits(lastQueryIndex, groupBytes) ? lastQueryIndex : -1;
+    } else {
+      const isBlocked = [];
+      for (const other of overlapping) {
+        if (queryIndexByEntry[other] !== void 0) {
+          isBlocked[queryIndexByEntry[other]] = true;
+        }
+      }
+      for (let candidate = 0; candidate < queryEntries.length && queryIndex < 0; candidate++) {
+        queryIndex = isBlocked[candidate] !== true && fits(candidate, groupBytes) ? candidate : -1;
+      }
+    }
+    if (queryIndex < 0) {
+      queryEntries.push([entries[index]]);
+      queryBytes.push(groupBytes);
+      queryIndex = queryEntries.length - 1;
+    } else {
+      queryEntries[queryIndex].push(entries[index]);
+      queryBytes[queryIndex] += 1 + groupBytes;
+    }
+    queryIndexByEntry[index] = queryIndex;
+  }
+  return queryEntries.map((queryGroup) => ({ query: queryGroup.map(({ group }) => group).join("|"), caseSensitive, wholeWord, entries: queryGroup }));
 }
 function buildEntriesOfCaseClass(terms, caseSensitive, shieldReplacements) {
   const spellingEntries = [];
-  const implicitReplacementEntries = [];
-  const replacementSpellingEntries = [];
+  const correctTextEntries = [];
   const firstTermByKey = /* @__PURE__ */ new Map();
   const spellingsSeen = /* @__PURE__ */ new Set();
-  const firstTermByReplacementKey = /* @__PURE__ */ new Map();
+  const coveredReplacementKeys = /* @__PURE__ */ new Set();
   const isSpellingOfReplacement = (term, spelling) => shieldReplacements && !caseSensitive && !hasNonWordEdge(term.replacement) && isEqualUpToCase(spelling, term.replacement);
   const rowsWithoutImplicitSpelling = /* @__PURE__ */ new Set();
-  const addEntry = (term, spelling, isImplicitReplacement) => {
+  const addSpelling = (term, spelling) => {
     const key = caseSensitive ? spelling : spelling.toLowerCase();
     const firstTerm = firstTermByKey.get(key);
     if (firstTerm !== void 0 && firstTerm !== term || spellingsSeen.has(spelling)) {
@@ -130,55 +293,57 @@ function buildEntriesOfCaseClass(terms, caseSensitive, shieldReplacements) {
     }
     firstTermByKey.set(key, term);
     spellingsSeen.add(spelling);
-    const entry = buildPlainEntry(term, spelling, isImplicitReplacement);
-    if (!caseSensitive && !isImplicitReplacement && isSpellingOfReplacement(term, spelling)) {
+    const entry = buildPlainEntry(term, spelling, key, false);
+    if (isSpellingOfReplacement(term, spelling)) {
       rowsWithoutImplicitSpelling.add(term);
-      firstTermByReplacementKey.set(key, term);
-      replacementSpellingEntries.push(entry);
+      coveredReplacementKeys.add(key);
+      correctTextEntries.push(entry);
     } else {
       spellingEntries.push(entry);
     }
   };
   for (const term of terms) {
     if (term.matchCase === caseSensitive) {
-      term.spellings.forEach((spelling) => addEntry(term, spelling, false));
+      term.spellings.forEach((spelling) => addSpelling(term, spelling));
     }
   }
-  for (const entry of [...spellingEntries, ...replacementSpellingEntries]) {
+  for (const entry of [...spellingEntries, ...correctTextEntries]) {
     if (entry.plainBytes > MAX_QUERY_BYTES) {
       throw new Error(`The spelling "${describeSpelling(entry.spelling)}" in data/terms.md is too long: its search pattern is ${entry.plainBytes} bytes (each punctuation character gains a backslash), over the ${MAX_QUERY_BYTES} byte limit`);
     }
   }
   if (shieldReplacements) {
+    const exactReplacementsSeen = /* @__PURE__ */ new Set();
     for (const term of terms) {
-      if (term.matchCase !== caseSensitive || hasNonWordEdge(term.replacement) || utf8Length(`(${escapeForRustRegex(term.replacement)})`) > MAX_QUERY_BYTES) {
+      if (term.matchCase !== caseSensitive || hasNonWordEdge(term.replacement)) {
         continue;
       }
-      if (caseSensitive) {
-        addEntry(term, term.replacement, false);
-      } else if (!rowsWithoutImplicitSpelling.has(term)) {
-        const key = term.replacement.toLowerCase();
-        if (!firstTermByReplacementKey.has(key)) {
-          firstTermByReplacementKey.set(key, term);
-          implicitReplacementEntries.push(buildPlainEntry(term, term.replacement, true));
-        }
+      const key = caseSensitive ? term.replacement : term.replacement.toLowerCase();
+      if (caseSensitive ? spellingsSeen.has(key) || exactReplacementsSeen.has(key) : rowsWithoutImplicitSpelling.has(term) || coveredReplacementKeys.has(key)) {
+        continue;
+      }
+      const entry = buildPlainEntry(term, term.replacement, key, !caseSensitive);
+      if (entry.groupBytes <= MAX_QUERY_BYTES) {
+        (caseSensitive ? exactReplacementsSeen : coveredReplacementKeys).add(key);
+        correctTextEntries.push(entry);
       }
     }
   }
-  return { spellingEntries, implicitReplacementEntries, replacementSpellingEntries };
+  return { spellingEntries, correctTextEntries };
 }
 function buildQueries(terms, callsBesidesSearches, shieldReplacements) {
   const ignoreCase = buildEntriesOfCaseClass(terms, false, shieldReplacements);
   const matchCase = buildEntriesOfCaseClass(terms, true, shieldReplacements);
   const ignoreCaseEdgeEntries = shieldReplacements ? buildEdgeReplacementEntries(terms, false) : [];
   const matchCaseEdgeEntries = shieldReplacements ? buildEdgeReplacementEntries(terms, true) : [];
+  const overlapCheckBudget = { textsLeft: MAX_TEXTS_CHECKED_FOR_OVERLAP };
   const queries = [
-    ...packEntries(ignoreCase.spellingEntries, false, true),
-    ...packEntries(ignoreCase.implicitReplacementEntries, false, true),
-    ...packEntries(ignoreCase.replacementSpellingEntries, false, true),
-    ...packEntries(ignoreCaseEdgeEntries, false, false),
-    ...packEntries(matchCase.spellingEntries, true, true),
-    ...packEntries(matchCaseEdgeEntries, true, false)
+    ...packEntriesWithoutOverlap(ignoreCase.spellingEntries, false, true, overlapCheckBudget),
+    ...packEntriesWithoutOverlap(ignoreCase.correctTextEntries, false, true, overlapCheckBudget),
+    ...packEntriesWithoutOverlap(ignoreCaseEdgeEntries, false, false, overlapCheckBudget),
+    ...packEntriesWithoutOverlap(matchCase.spellingEntries, true, true, overlapCheckBudget),
+    ...packEntriesWithoutOverlap(matchCase.correctTextEntries, true, true, overlapCheckBudget),
+    ...packEntriesWithoutOverlap(matchCaseEdgeEntries, true, false, overlapCheckBudget)
   ];
   const maxSearches = MAX_OPERATION_CALLS - callsBesidesSearches;
   if (queries.length > maxSearches) {

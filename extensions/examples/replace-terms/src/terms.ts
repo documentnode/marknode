@@ -18,6 +18,10 @@ export interface QueryEntry {
   group: string;
   /** UTF-8 bytes of the plain escaped spelling: orders the alternation longest spelling first. */
   plainBytes: number;
+  /** UTF-8 bytes of `group`. */
+  groupBytes: number;
+  /** The spelling in the case of its query: as it is for a match-case query, in lower case for an ignore-case one. */
+  foldedSpelling: string;
   /**
    * True for the replacement of an ignore-case row searched as an implicit spelling of that row (Replace terms): its
    * match is proposed only where a spelling of the row lies inside it, else it is correct text up to case.
@@ -66,9 +70,11 @@ export const MATCH_CONTEXT_UNITS = 40;
  * search costs about 0.02 s with 48 matches and about 0.35 s with 1000, so about 0.33 ms for each match it returns,
  * almost all of it carrying the match from the host to the script; merging 4500 matches takes about 0.2 s, and the
  * review's items and the write about 0.3 s. Reading the dictionary and building the queries cost about 1.1 to 1.5 ms for
- * each row (two spellings and a replacement), the host being two orders of magnitude slower than Node: 0.3 s for the
- * shipped-shape 200 rows (400 spellings), 0.8 s for 600 rows, 1.3 s for 1200 rows of random words, 2.7 s for 2400 rows,
- * which leaves 0.3 s of the deadline below for their searches.
+ * each row (two spellings and a replacement), the host being two orders of magnitude slower than Node: 0.33 s for the
+ * shipped-shape 200 rows (400 spellings), 0.8 s for 600 rows, 1.3 to 1.4 s for 1200 rows of random words, 2.6 to 2.8 s for 2400
+ * rows, which leaves 0.2 to 0.4 s of the deadline below for their searches. Keeping overlapping texts apart
+ * (`MAX_TEXTS_CHECKED_FOR_OVERLAP`) costs nothing measurable for a dictionary in which no text holds the start of
+ * another, and about 0.4 ms for each text that does, up to 0.2 s.
  * No further search is started once this many milliseconds have passed since the command started (not since its first
  * search: reading the dictionary and building the queries count): the largest search (1000 matches) started just before
  * this limit still ends before 3.5 s, and what follows stays under 1 s. It applies to every search of the first round,
@@ -104,6 +110,14 @@ export const SEARCH_TARGET_MARGIN = 1.5;
  * long as the spellings take as many queries again.
  */
 export const RESERVED_SEARCH_ROUNDS = 2;
+
+/**
+ * The most texts that `buildQueries` looks at closely for overlaps with other texts (`listOverlappingTexts`), over all
+ * its queries. Measured in the script host, a text costs about 0.4 ms there (5 to 60 µs a string operation), so this is
+ * about 0.2 s of the 3 s a run may use before its searches; a dictionary with more such texts is packed without the rule,
+ * as `packEntries` does.
+ */
+export const MAX_TEXTS_CHECKED_FOR_OVERLAP = 500;
 
 const MISSING_TABLE_MESSAGE = 'The dictionary data/terms.md has no table with Find and Replace with columns';
 
@@ -173,9 +187,10 @@ function describeSpelling(spelling: string): string {
 }
 
 /** The plain entry of a spelling: its escaped text as one capture group. */
-function buildPlainEntry(term: Term, spelling: string, isImplicitReplacement: boolean): QueryEntry {
+function buildPlainEntry(term: Term, spelling: string, foldedSpelling: string, isImplicitReplacement: boolean): QueryEntry {
   const group = `(${escapeForRustRegex(spelling)})`;
-  return { term, spelling, group, plainBytes: utf8Length(group), isImplicitReplacement };
+  const groupBytes = utf8Length(group);
+  return { term, spelling, group, plainBytes: groupBytes, groupBytes, foldedSpelling, isImplicitReplacement };
 }
 
 /** True when `text` begins or ends with a character that is not a word character: `doc.find`'s whole-word option never matches it standing alone. */
@@ -190,11 +205,11 @@ function hasNonWordEdge(text: string): boolean {
  * only at an edge that is a word character: `(\.NET\b)`, `(\bYahoo!)`, `(\bC\#)`. `plainBytes` leaves the `\b` out, so
  * the alternation orders these as it orders plain spellings.
  */
-function buildEdgeReplacementEntry(term: Term, isImplicitReplacement: boolean): QueryEntry {
+function buildEdgeReplacementEntry(term: Term, foldedSpelling: string, isImplicitReplacement: boolean): QueryEntry {
   const characters = [...term.replacement];
   const escaped = escapeForRustRegex(term.replacement);
   const group = `(${isWordCharacter(characters[0]) ? '\\b' : ''}${escaped}${isWordCharacter(characters[characters.length - 1]) ? '\\b' : ''})`;
-  return { term, spelling: term.replacement, group, plainBytes: utf8Length(`(${escaped})`), isImplicitReplacement };
+  return { term, spelling: term.replacement, group, plainBytes: utf8Length(`(${escaped})`), groupBytes: utf8Length(group), foldedSpelling, isImplicitReplacement };
 }
 
 /**
@@ -214,8 +229,8 @@ function buildEdgeReplacementEntries(terms: readonly Term[], caseSensitive: bool
     const key = caseSensitive ? term.replacement : term.replacement.toLowerCase();
     if (term.matchCase === caseSensitive && hasNonWordEdge(term.replacement) && !keysSeen.has(key)) {
       keysSeen.add(key);
-      const entry = buildEdgeReplacementEntry(term, !caseSensitive);
-      if (utf8Length(entry.group) <= MAX_QUERY_BYTES) {
+      const entry = buildEdgeReplacementEntry(term, key, !caseSensitive);
+      if (entry.groupBytes <= MAX_QUERY_BYTES) {
         entries.push(entry);
       }
     }
@@ -240,7 +255,7 @@ function packEntries(entries: readonly QueryEntry[], caseSensitive: boolean, who
     currentBytes = 0;
   };
   for (const entry of sorted) {
-    const groupBytes = utf8Length(entry.group);
+    const { groupBytes } = entry;
     if (current.length > 0 && currentBytes + 1 + groupBytes > MAX_QUERY_BYTES) {
       flush();
     }
@@ -251,18 +266,249 @@ function packEntries(entries: readonly QueryEntry[], caseSensitive: boolean, who
   return queries;
 }
 
+/** A character that is not an ASCII letter, digit, `_` or space (see `listOverlappingTexts`). */
+const NOT_ASCII_WORD_OR_SPACE = /[^A-Za-z0-9_ \n]/g;
+
+/** What is left of `MAX_TEXTS_CHECKED_FOR_OVERLAP` while the queries of one dictionary are built. */
+interface OverlapCheckBudget {
+  textsLeft: number;
+}
+
+/** A place in a text where another text can start, with the length of the first word the text there begins with (0 when it begins with a non-word character). */
+interface StartInText {
+  offset: number;
+  firstWordLength: number;
+}
+
+/**
+ * The pairs of texts that a regex alternation must not hold together: for each index (an array with holes: none for a text
+ * with no partner), the indexes of the other texts of `foldedTexts` that can start strictly inside it or that it can start strictly inside, in a document where both are
+ * matched (`wholeWord`: at word boundaries; otherwise a text also starts, or ends, at a non-word character, as a
+ * replacement with a non-word edge carries a `\b` only at a word-character edge). Of two such texts in one query, the
+ * earlier match consumes the start of the other, and when that match is later dropped (it overlaps a match of another
+ * query) the other is lost, though it is real. Texts that only share a start (one a prefix of the other) are no pair:
+ * the longer is tried first, and a match that drops it overlaps the shorter too.
+ * A text is found inside another when it is a word-boundary slice of it (looked up as a set member), or when it begins
+ * with a tail of it from a boundary, so it continues beyond it (binary search over the sorted texts, as
+ * `hasLongerTextWithPrefix`; a whole-word text is sorted with a NUL after its first word, so that a tail that ends in a
+ * word does not find the texts whose first word merely begins with it). Not when that tail ends in a word character and
+ * the text goes on with one: the first text ends at a word boundary, so no word character can follow it. A text
+ * overlapping itself (`Go Go`) is no pair, however much its own occurrences consume each other (a limit in the README: no
+ * query can find both, and a spelling inside the lost one may be proposed), and neither are two entries of one text (a
+ * spelling and its case variant of one row): where one matches the other does too, and is dropped with it.
+ * Cheap for a dictionary with no pair, as most are, because the script host is slow (a call costs about 5 to 60 µs):
+ * a whole-word text can only have another text start inside it at the start of a word (or of the non-word characters
+ * between two) that is the first word of some text, so only the texts that hold such a word past their first are
+ * looked at closely. The words are those of the texts with every character but an ASCII letter, digit, `_` and space
+ * taken for a boundary, which only adds candidates.
+ */
+function listOverlappingTexts(foldedTexts: readonly string[], wholeWord: boolean, overlapCheckBudget: OverlapCheckBudget): number[][] {
+  // Arrays indexed by entry, not a Map or Set keyed by number: in the script host a Map keyed by number costs about 0.15 ms an access.
+  const overlappingIndexes: number[][] = [];
+  const link = (first: number, second: number): void => {
+    if (first !== second && foldedTexts[first] !== foldedTexts[second]) {
+      (overlappingIndexes[first] ??= []).push(second);
+      (overlappingIndexes[second] ??= []).push(first);
+    }
+  };
+  // The texts to look at closely, with the places where another text can start inside them and the offsets where one can end.
+  const candidates: Array<{ index: number; starts: StartInText[]; ends: number[] }> = [];
+  const listExactBoundaries = (index: number): void => {
+    const starts: StartInText[] = [];
+    const ends: number[] = [];
+    let offset = 0;
+    let previousIsWord = false;
+    for (const character of foldedTexts[index]) {
+      const isWord = isWordCharacter(character);
+      if (offset > 0) {
+        const isBoundary = isWord !== previousIsWord;
+        if (isBoundary || (!wholeWord && !isWord)) {
+          starts.push({ offset, firstWordLength: 0 });
+        }
+        if (isBoundary || (!wholeWord && !previousIsWord)) {
+          ends.push(offset);
+        }
+      }
+      previousIsWord = isWord;
+      offset += character.length;
+    }
+    if (starts.length > 0) {
+      candidates.push({ index, starts, ends });
+    }
+  };
+  const lines = wholeWord ? foldedTexts.join('\n').replace(NOT_ASCII_WORD_OR_SPACE, ' ').split('\n') : [];
+  const firstWordLengths: number[] = [];
+  const isSplitIntoWords = wholeWord && lines.length === foldedTexts.length;
+  if (!isSplitIntoWords) {
+    foldedTexts.forEach((text, index) => listExactBoundaries(index));
+  } else {
+    const firstWords = new Set<string>();
+    const wordsByIndex: string[][] = [];
+    lines.forEach((line, index) => {
+      const space = line.indexOf(' ');
+      if (space < 0) {
+        firstWords.add(line);
+        firstWordLengths[index] = line.length;
+      } else {
+        const words = line.split(' ');
+        firstWords.add(words[0]);
+        firstWordLengths[index] = space;
+        wordsByIndex[index] = words;
+      }
+    });
+    const startsAfterNonWord = firstWords.has('');
+    wordsByIndex.forEach((words, index) => {
+      let hasWordThatBeginsText = startsAfterNonWord;
+      for (let wordIndex = 1; wordIndex < words.length && !hasWordThatBeginsText; wordIndex++) {
+        hasWordThatBeginsText = firstWords.has(words[wordIndex]);
+      }
+      if (!hasWordThatBeginsText) {
+        return;
+      }
+      const starts: StartInText[] = [];
+      const ends: number[] = [];
+      let offset = 0;
+      for (const word of words) {
+        if (word.length > 0) {
+          if (offset > 0) {
+            ends.push(offset);
+            if (firstWords.has(word)) {
+              starts.push({ offset, firstWordLength: word.length });
+            }
+          }
+          ends.push(offset + word.length);
+          if (startsAfterNonWord && offset + word.length < lines[index].length) {
+            starts.push({ offset: offset + word.length, firstWordLength: 0 });
+          }
+        }
+        offset += word.length + 1;
+      }
+      if (starts.length > 0) {
+        candidates.push({ index, starts, ends });
+      }
+    });
+  }
+  if (candidates.length === 0 || candidates.length > overlapCheckBudget.textsLeft) {
+    return overlappingIndexes;
+  }
+  overlapCheckBudget.textsLeft -= candidates.length;
+  const sortKeyOf = (text: string, firstWordLength: number): string => (isSplitIntoWords ? `${text.slice(0, firstWordLength)}\0${text.slice(firstWordLength)}` : text);
+  const indexesByKey = new Map<string, number[]>();
+  const indexesByText = new Map<string, number[]>();
+  const addIndex = (indexesByString: Map<string, number[]>, string: string, index: number): void => {
+    const indexes = indexesByString.get(string);
+    if (indexes === undefined) {
+      indexesByString.set(string, [index]);
+    } else {
+      indexes.push(index);
+    }
+  };
+  foldedTexts.forEach((text, index) => {
+    addIndex(indexesByKey, sortKeyOf(text, firstWordLengths[index]), index);
+    addIndex(indexesByText, text, index);
+  });
+  const sortedKeys = [...indexesByKey.keys()].sort();
+  const longestTextLength = foldedTexts.reduce((longest, text) => Math.max(longest, text.length), 0);
+  for (const { index, starts, ends } of candidates) {
+    const text = foldedTexts[index];
+    const endsWithWordCharacter = isWordCharacter(characterBefore(text, text.length));
+    for (const { offset: start, firstWordLength } of starts) {
+      const tail = text.slice(start);
+      const tailKey = sortKeyOf(tail, firstWordLength);
+      let low = 0;
+      let high = sortedKeys.length;
+      while (low < high) {
+        const middle = (low + high) >> 1;
+        if (sortedKeys[middle] < tailKey) {
+          low = middle + 1;
+        } else {
+          high = middle;
+        }
+      }
+      for (let position = low; position < sortedKeys.length && sortedKeys[position].startsWith(tailKey); position++) {
+        for (const other of indexesByKey.get(sortedKeys[position]) as number[]) {
+          const continuesWithWord = foldedTexts[other].length > tail.length && isWordCharacter(characterAt(foldedTexts[other], tail.length));
+          if (!(endsWithWordCharacter && continuesWithWord)) {
+            link(index, other);
+          }
+        }
+      }
+      for (const end of ends) {
+        if (end > start && end - start <= longestTextLength) {
+          indexesByText.get(text.slice(start, end))?.forEach((other) => link(index, other));
+        }
+      }
+    }
+  }
+  return overlappingIndexes;
+}
+
+/**
+ * Packs entries into queries of one case class like `packEntries` (longest first, up to the 1 KiB limit), but so that
+ * no two texts that can overlap in a document (`listOverlappingTexts`) share a query: a match of a text that is later
+ * dropped for overlapping a match of another query then never consumes text that another entry would have matched.
+ * An entry with no such partner goes where `packEntries` would put it; one with partners goes in the first query that
+ * holds none of them and has room, or in a query of its own. Every query keeps its entries longest first.
+ */
+function packEntriesWithoutOverlap(entries: readonly QueryEntry[], caseSensitive: boolean, wholeWord: boolean, overlapCheckBudget: OverlapCheckBudget): TermQuery[] {
+  const overlappingIndexes = listOverlappingTexts(entries.map(({ foldedSpelling }) => foldedSpelling), wholeWord, overlapCheckBudget);
+  // Longest first, in dictionary order among the same length: a bucket for each length, as a comparison sort of thousands is slow in the script host.
+  const indexesByPlainBytes: number[][] = [];
+  entries.forEach(({ plainBytes }, index) => {
+    (indexesByPlainBytes[plainBytes] ??= []).push(index);
+  });
+  const order: number[] = [];
+  for (let plainBytes = indexesByPlainBytes.length - 1; plainBytes >= 0; plainBytes--) {
+    for (const index of indexesByPlainBytes[plainBytes] ?? []) {
+      order.push(index);
+    }
+  }
+  const queryEntries: QueryEntry[][] = [];
+  const queryBytes: number[] = [];
+  const queryIndexByEntry: number[] = [];
+  const fits = (queryIndex: number, groupBytes: number): boolean => queryBytes[queryIndex] + 1 + groupBytes <= MAX_QUERY_BYTES;
+  for (const index of order) {
+    const { groupBytes } = entries[index];
+    const overlapping = overlappingIndexes[index];
+    let queryIndex = -1;
+    if (overlapping === undefined) {
+      const lastQueryIndex = queryEntries.length - 1;
+      queryIndex = lastQueryIndex >= 0 && fits(lastQueryIndex, groupBytes) ? lastQueryIndex : -1;
+    } else {
+      const isBlocked: boolean[] = [];
+      for (const other of overlapping) {
+        if (queryIndexByEntry[other] !== undefined) {
+          isBlocked[queryIndexByEntry[other]] = true;
+        }
+      }
+      for (let candidate = 0; candidate < queryEntries.length && queryIndex < 0; candidate++) {
+        queryIndex = isBlocked[candidate] !== true && fits(candidate, groupBytes) ? candidate : -1;
+      }
+    }
+    if (queryIndex < 0) {
+      queryEntries.push([entries[index]]);
+      queryBytes.push(groupBytes);
+      queryIndex = queryEntries.length - 1;
+    } else {
+      queryEntries[queryIndex].push(entries[index]);
+      queryBytes[queryIndex] += 1 + groupBytes;
+    }
+    queryIndexByEntry[index] = queryIndex;
+  }
+  return queryEntries.map((queryGroup) => ({ query: queryGroup.map(({ group }) => group).join('|'), caseSensitive, wholeWord, entries: queryGroup }));
+}
+
 /** The entries of one case class: the spellings of its rows, and (Replace terms) the replacements that are searched as correct text. */
 interface CaseClassEntries {
-  /** The spellings; in the match-case class also the exact replacements, which are searched with them. */
+  /** The spellings of the rows, except (ignore-case class) those that are their row's replacement up to case. */
   spellingEntries: QueryEntry[];
-  /** The ignore-case class only: the replacements of the rows as implicit spellings. */
-  implicitReplacementEntries: QueryEntry[];
   /**
-   * The ignore-case class only: the spellings that are their row's replacement up to case (`Marknode` for `MarkNode`),
-   * which stand for the implicit spelling of that row. A dropped match of any other spelling consumes text in its own
-   * query, so these are searched in queries of their own, as the implicit replacements are (see `buildQueries`).
+   * The correct text, searched in queries without any spelling (see `buildQueries`): in the ignore-case class the
+   * spellings that are their row's replacement up to case (`Marknode` for `MarkNode`), which stand for the implicit
+   * spelling of that row, then the replacements of the rows as implicit spellings; in the match-case class the exact
+   * replacements of the rows.
    */
-  replacementSpellingEntries: QueryEntry[];
+  correctTextEntries: QueryEntry[];
 }
 
 /**
@@ -275,23 +521,21 @@ interface CaseClassEntries {
  * variant of it (`node.js`) is matched whole, instead of being searched for its inner spelling (`Node.js` →
  * `Node.js.js`), and proposed as the replacement when a spelling of the row lies inside it (see
  * `FoundMatch.isCorrectUpToCase`). It is entered even when another row has the same text as a spelling: the spelling
- * wins the match at that range, and the replacement still shields what it covers (a spelling of the other row may be
- * hidden by a dropped match of its own query). A spelling that is its row's replacement up to case (`Marknode` for
- * `MarkNode`) is entered in its place, as a replacement entry and not as an implicit spelling: its match is the same, and
- * a second entry would only return each occurrence twice. In the match-case class the replacement is exact. A
- * replacement over the query limit is left out. A replacement with a non-word edge is not entered here: see
- * `buildEdgeReplacementEntries`.
+ * wins the match at that range, and the replacement still shields what it covers. A spelling that is its row's
+ * replacement up to case (`Marknode` for `MarkNode`) is entered in its place, as correct text and not as an implicit
+ * spelling: its match is the same, and a second entry would only return each occurrence twice. In the match-case class
+ * the replacement is exact, and entered only when no row has that text as a spelling. A replacement over the query
+ * limit is left out. A replacement with a non-word edge is not entered here: see `buildEdgeReplacementEntries`.
  */
 function buildEntriesOfCaseClass(terms: readonly Term[], caseSensitive: boolean, shieldReplacements: boolean): CaseClassEntries {
   const spellingEntries: QueryEntry[] = [];
-  const implicitReplacementEntries: QueryEntry[] = [];
-  const replacementSpellingEntries: QueryEntry[] = [];
+  const correctTextEntries: QueryEntry[] = [];
   const firstTermByKey = new Map<string, Term>();
   const spellingsSeen = new Set<string>();
-  const firstTermByReplacementKey = new Map<string, Term>();
+  const coveredReplacementKeys = new Set<string>();
   const isSpellingOfReplacement = (term: Term, spelling: string): boolean => shieldReplacements && !caseSensitive && !hasNonWordEdge(term.replacement) && isEqualUpToCase(spelling, term.replacement);
   const rowsWithoutImplicitSpelling = new Set<Term>();
-  const addEntry = (term: Term, spelling: string, isImplicitReplacement: boolean): void => {
+  const addSpelling = (term: Term, spelling: string): void => {
     const key = caseSensitive ? spelling : spelling.toLowerCase();
     const firstTerm = firstTermByKey.get(key);
     if ((firstTerm !== undefined && firstTerm !== term) || spellingsSeen.has(spelling)) {
@@ -299,60 +543,64 @@ function buildEntriesOfCaseClass(terms: readonly Term[], caseSensitive: boolean,
     }
     firstTermByKey.set(key, term);
     spellingsSeen.add(spelling);
-    const entry = buildPlainEntry(term, spelling, isImplicitReplacement);
-    if (!caseSensitive && !isImplicitReplacement && isSpellingOfReplacement(term, spelling)) {
+    const entry = buildPlainEntry(term, spelling, key, false);
+    if (isSpellingOfReplacement(term, spelling)) {
       rowsWithoutImplicitSpelling.add(term);
-      firstTermByReplacementKey.set(key, term);
-      replacementSpellingEntries.push(entry);
+      coveredReplacementKeys.add(key);
+      correctTextEntries.push(entry);
     } else {
       spellingEntries.push(entry);
     }
   };
   for (const term of terms) {
     if (term.matchCase === caseSensitive) {
-      term.spellings.forEach((spelling) => addEntry(term, spelling, false));
+      term.spellings.forEach((spelling) => addSpelling(term, spelling));
     }
   }
-  for (const entry of [...spellingEntries, ...replacementSpellingEntries]) {
+  for (const entry of [...spellingEntries, ...correctTextEntries]) {
     if (entry.plainBytes > MAX_QUERY_BYTES) {
       throw new Error(`The spelling "${describeSpelling(entry.spelling)}" in data/terms.md is too long: its search pattern is ${entry.plainBytes} bytes (each punctuation character gains a backslash), over the ${MAX_QUERY_BYTES} byte limit`);
     }
   }
   if (shieldReplacements) {
+    const exactReplacementsSeen = new Set<string>();
     for (const term of terms) {
-      if (term.matchCase !== caseSensitive || hasNonWordEdge(term.replacement) || utf8Length(`(${escapeForRustRegex(term.replacement)})`) > MAX_QUERY_BYTES) {
+      if (term.matchCase !== caseSensitive || hasNonWordEdge(term.replacement)) {
         continue;
       }
-      if (caseSensitive) {
-        addEntry(term, term.replacement, false);
-      } else if (!rowsWithoutImplicitSpelling.has(term)) {
-        const key = term.replacement.toLowerCase();
-        if (!firstTermByReplacementKey.has(key)) {
-          firstTermByReplacementKey.set(key, term);
-          implicitReplacementEntries.push(buildPlainEntry(term, term.replacement, true));
-        }
+      const key = caseSensitive ? term.replacement : term.replacement.toLowerCase();
+      if (caseSensitive ? spellingsSeen.has(key) || exactReplacementsSeen.has(key) : rowsWithoutImplicitSpelling.has(term) || coveredReplacementKeys.has(key)) {
+        continue;
+      }
+      const entry = buildPlainEntry(term, term.replacement, key, !caseSensitive);
+      if (entry.groupBytes <= MAX_QUERY_BYTES) {
+        (caseSensitive ? exactReplacementsSeen : coveredReplacementKeys).add(key);
+        correctTextEntries.push(entry);
       }
     }
   }
-  return { spellingEntries, implicitReplacementEntries, replacementSpellingEntries };
+  return { spellingEntries, correctTextEntries };
 }
 
 /**
- * The first pass: every spelling, plain, combined into as few queries as the 1 KiB limit allows (see `packEntries`),
- * then (Replace terms) each row's replacement as correct text that shields. A dictionary costs about one call per kibibyte
- * of spellings. Throws when the queries plus `callsBesidesSearches` (the other operation calls the command makes) exceed
- * `MAX_OPERATION_CALLS`, or when one spelling alone is over the query limit. The queries, in this order, which also
- * decides which row wins when two matches have one range (an ignore-case row wins over a match-case row):
+ * The first pass: every spelling, plain, combined into as few queries as the 1 KiB limit allows, then (Replace terms)
+ * each row's replacement as correct text that shields. A dictionary costs about one call per kibibyte of spellings.
+ * Throws when the queries plus `callsBesidesSearches` (the other operation calls the command makes) exceed
+ * `MAX_OPERATION_CALLS`, or when one spelling alone is over the query limit.
+ * The invariant: a match that is dropped for overlapping a match of another query must not consume text in its own query
+ * that another entry would have matched, or correct text goes unrecognised and a spelling inside it is changed
+ * (`Open Google Docs Editor Pro.`: the `Docs Editor` dropped inside the correct `Google Docs` consumes the `Editor` of
+ * the correct `Editor Pro`, and `Pro` is proposed beside it). So the correct text is searched in queries that hold no
+ * spelling, and in every query no two texts that can overlap in a document share it (`packEntriesWithoutOverlap`).
+ * The queries, in this order, which also decides which row wins when two matches have one range (an ignore-case row wins
+ * over a match-case row):
  * 1. the spellings of the ignore-case rows, except those that are their row's replacement up to case;
- * 2. the replacements of the ignore-case rows, whole-word, as implicit spellings, in queries of their own: no spelling
- *    is in them, so a spelling dropped for overlapping an earlier match cannot consume the start of a replacement that
- *    follows it in its own query (`Editor Pro` after the `Docs Editor` dropped inside `Google Docs`), which would leave
- *    a spelling of the row (`Pro`) inside it to be proposed beside it;
- * 3. the spellings that are their row's replacement up to case (`Marknode` for `MarkNode`), in queries of their own for
- *    the same reason, and apart from the implicit replacements, as a match of one that is dropped consumes text too;
- * 4. the replacements of the ignore-case rows with a non-word edge, searched without the whole-word option
+ * 2. the correct text of the ignore-case rows, whole-word: the spellings that are their row's replacement up to case
+ *    (`Marknode` for `MarkNode`) and the replacements, as implicit spellings;
+ * 3. the replacements of the ignore-case rows with a non-word edge, searched without the whole-word option
  *    (`buildEdgeReplacementEntries`);
- * 5. the spellings and the exact replacements of the match-case rows, whole-word;
+ * 4. the spellings of the match-case rows;
+ * 5. the exact replacements of the match-case rows, whole-word;
  * 6. the replacements of the match-case rows with a non-word edge.
  * At one range the earlier query wins, except that a match correct up to case yields (`resolveOverlaps`).
  */
@@ -361,13 +609,14 @@ function buildQueries(terms: readonly Term[], callsBesidesSearches: number, shie
   const matchCase = buildEntriesOfCaseClass(terms, true, shieldReplacements);
   const ignoreCaseEdgeEntries = shieldReplacements ? buildEdgeReplacementEntries(terms, false) : [];
   const matchCaseEdgeEntries = shieldReplacements ? buildEdgeReplacementEntries(terms, true) : [];
+  const overlapCheckBudget = { textsLeft: MAX_TEXTS_CHECKED_FOR_OVERLAP };
   const queries = [
-    ...packEntries(ignoreCase.spellingEntries, false, true),
-    ...packEntries(ignoreCase.implicitReplacementEntries, false, true),
-    ...packEntries(ignoreCase.replacementSpellingEntries, false, true),
-    ...packEntries(ignoreCaseEdgeEntries, false, false),
-    ...packEntries(matchCase.spellingEntries, true, true),
-    ...packEntries(matchCaseEdgeEntries, true, false),
+    ...packEntriesWithoutOverlap(ignoreCase.spellingEntries, false, true, overlapCheckBudget),
+    ...packEntriesWithoutOverlap(ignoreCase.correctTextEntries, false, true, overlapCheckBudget),
+    ...packEntriesWithoutOverlap(ignoreCaseEdgeEntries, false, false, overlapCheckBudget),
+    ...packEntriesWithoutOverlap(matchCase.spellingEntries, true, true, overlapCheckBudget),
+    ...packEntriesWithoutOverlap(matchCase.correctTextEntries, true, true, overlapCheckBudget),
+    ...packEntriesWithoutOverlap(matchCaseEdgeEntries, true, false, overlapCheckBudget),
   ];
   const maxSearches = MAX_OPERATION_CALLS - callsBesidesSearches;
   if (queries.length > maxSearches) {
@@ -566,7 +815,7 @@ function buildSecondPassGroup(truncatedQuery: TermQuery, startsInsideAndEndsBeyo
         excludedTexts.set(term.replacement, term);
         if (!excludingGroups.has(excludingGroup)) {
           excludingGroups.add(excludingGroup);
-          rebuilt.push({ ...entry, group: excludingGroup });
+          rebuilt.push({ ...entry, group: excludingGroup, groupBytes: utf8Length(excludingGroup) });
         }
         continue;
       }
@@ -667,6 +916,35 @@ function hasSpellingInside(term: Term, match: { range: TextRange; text: string; 
     }
     return false;
   });
+}
+
+/**
+ * Whether the replacement of the row of `match` stands exactly in the line context `doc.find` returned (`before` + the
+ * match + `after`, each side `MATCH_CONTEXT_UNITS` units) over the whole match, whole-word at an edge that is a word
+ * character. Such a spelling is inside its own row's correct text and is never proposed, whatever the queries found:
+ * correct text can be lost to the overlap of its own occurrences (`Pro Pro Pro` in a run of `Pro`), and the spelling
+ * would then be changed again in every run. Exact, also for an ignore-case row: a case variant of the replacement with a
+ * spelling inside is replaced whole, and where that match was lost the spelling's own change stays. Only a longer
+ * replacement can cover a match, so a spelling that is its replacement up to case is not affected. A replacement longer
+ * than the context is not recognised (README limit). Native `indexOf` only, no regex.
+ */
+function isInsideOwnReplacement(match: { range: TextRange; text: string; term: Term; before: string; after: string }): boolean {
+  const { replacement } = match.term;
+  if (replacement.length <= match.text.length || match.range.start.line !== match.range.end.line) {
+    return false;
+  }
+  const lineText = match.before + match.text + match.after;
+  const matchStart = match.before.length;
+  const matchEnd = matchStart + match.text.length;
+  for (let index = lineText.indexOf(replacement, Math.max(0, matchEnd - replacement.length)); index >= 0 && index <= matchStart; index = lineText.indexOf(replacement, index + 1)) {
+    const end = index + replacement.length;
+    const startsAtBoundary = !isWordCharacter(characterAt(replacement, 0)) || !isWordCharacter(characterBefore(lineText, index));
+    const endsAtBoundary = !isWordCharacter(characterBefore(replacement, replacement.length)) || !isWordCharacter(characterAt(lineText, end));
+    if (end >= matchEnd && startsAtBoundary && endsAtBoundary) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function runQuery(doc: Doc, query: TermQuery, node: NodeHandle | undefined, limit: number = MAX_MATCHES): QueryRun {
@@ -848,9 +1126,9 @@ function listValidPrefix(found: readonly FoundMatch[], runs: readonly QueryRun[]
   return { matches: dropped === undefined ? resolved : resolved.filter((match) => !dropped(match)), isCut: cutoff !== null };
 }
 
-/** The valid prefix of the matches of `runs` that Replace terms proposes: overlaps resolved first (so correct text shields), then those equal to their replacement, or correct up to case, dropped. */
+/** The valid prefix of the matches of `runs` that Replace terms proposes: overlaps resolved first (so correct text shields), then those equal to their replacement, correct up to case, or inside their own row's replacement (`isInsideOwnReplacement`), dropped. */
 function listValidChanges(found: readonly FoundMatch[], runs: readonly QueryRun[]): ValidPrefix {
-  return listValidPrefix(found, runs, (match) => match.text === match.term.replacement || match.isCorrectUpToCase);
+  return listValidPrefix(found, runs, (match) => match.text === match.term.replacement || match.isCorrectUpToCase || isInsideOwnReplacement(match));
 }
 
 function toCollectedMatches({ matches, isCut }: ValidPrefix, searchStopReason: SearchStopReason | null): CollectedMatches {
