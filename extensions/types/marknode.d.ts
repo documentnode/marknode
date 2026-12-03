@@ -70,6 +70,45 @@ export interface FindOptions {
 /** What `find` leaves out of its search. */
 export type FindSkip = 'code';
 
+/** One literal term of `findTerms`. */
+export interface FindTerm {
+  /** Your own name for the term, 1 to 256 bytes, returned as `termId` on each of its matches. It need not be unique. */
+  id: string;
+  /** Match letter case exactly. When false, letters match their other-case forms (`Σ`, `σ` and `ς` match each other; `ß` does not match `ss`). False when absent. */
+  matchCase?: boolean;
+  /** The text to look for, literally: at most 1,024 bytes, on one line (no line break), and not only whitespace. It is not trimmed. */
+  text: string;
+  /** Match only where the term does not continue a word. A word is a run of letters, digits and underscores of any script, so the character before the match must not be one when the term starts with one, and the character after must not be one when the term ends with one. A term that starts or ends with other characters (`.NET`, `C#`, `Yahoo!`) is held to this only at its word-character end. False when absent. */
+  wholeWord?: boolean;
+}
+
+/** One occurrence of one of the terms. */
+export interface FindTermsMatch {
+  /** Up to 40 UTF-16 code units of the same line after the match. */
+  after: string;
+  /** Up to 40 UTF-16 code units of the same line before the match. */
+  before: string;
+  /** The index path of the innermost node whose section contains the match; null before the first node. */
+  node: string | null;
+  range: TextRange;
+  /** The `id` of the term that matched. */
+  termId: string;
+  /** The whole matched text, in the case it has in the document. */
+  text: string;
+}
+
+/** How `findTerms` searches: the part of the document, what to leave out, where to start, and how many matches to return. */
+export interface FindTermsOptions {
+  /** Where the search starts: only matches that start at or after this position are found. To continue after a result with `truncated` set, pass the `end` of the last match's range: the continuation is exactly what the first call would have returned next. A line that does not exist in the document, or a column that is not inside its line, is refused. The start of the document when absent. */
+  from?: TextPosition | null;
+  /** The most matches to return, 1 to 1000; 1000 when absent. */
+  limit?: number | null;
+  /** Search only this node's section; the whole document when absent. */
+  node?: NodeHandle;
+  /** `code` leaves out everything a reader does not see as prose (code, math, frontmatter, HTML, link destinations): a match that overlaps such text is dropped, and a shorter match at the same place can still be found. Nothing is left out when absent. */
+  skip?: FindSkip | null;
+}
+
 export type InsertPosition = 'before' | 'after' | 'into' | 'replace';
 
 /** The only outline node kinds exposed by the document-operations contract. */
@@ -145,6 +184,15 @@ export interface FindResult {
   version: string;
 }
 
+/** The result of `doc.findTerms`. */
+export interface FindTermsResult {
+  matches: FindTermsMatch[];
+  /** True when there were more than `limit` matches and only the first `limit` are returned. */
+  truncated: boolean;
+  /** The version of exactly the text searched; every match's range carries it. */
+  version: string;
+}
+
 /** The result of `doc.replaceText`. */
 export interface ReplaceTextResult {
   ranges: TextRange[];
@@ -185,6 +233,12 @@ export interface Doc {
    * @param query The text to search for: a literal, or a regular expression when `options.regex` is set. At most 1,024 bytes; empty or whitespace-only is refused.
    */
   find(query: string, options?: FindOptions): FindResult;
+
+  /**
+   * Reads the document; needs the `doc.read` permission.
+   * @param terms The literal terms to look for, 1 to 10,000 of them, with at most 1 MiB of text in all. They are searched together in one pass: where terms overlap, the earliest match wins, then the longest, then the term that comes first in this list.
+   */
+  findTerms(terms: FindTerm[], options?: FindTermsOptions): FindTermsResult;
 
   /**
    * Changes the document; needs the `doc.write` permission.
