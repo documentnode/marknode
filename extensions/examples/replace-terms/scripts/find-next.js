@@ -116,18 +116,19 @@ function buildEntriesOfCaseClass(terms, isMatchCase, shieldReplacements) {
   }
   return [...spellingEntries, ...correctTextEntries, ...edgeEntries];
 }
-function checkFindTermsLimits(entries) {
+function checkFindTermsLimits(entries, withReplacements) {
+  const what = withReplacements ? "spellings and replacements" : "spellings";
   if (entries.length > MAX_SEARCH_TERMS) {
-    throw new Error(`The dictionary data/terms.md needs ${entries.length} search terms (spellings and replacements), over the ${MAX_SEARCH_TERMS} limit; remove some rows`);
+    throw new Error(`The dictionary data/terms.md needs ${entries.length} search terms (${what}), over the ${MAX_SEARCH_TERMS} limit; remove some rows`);
   }
   const totalBytes = entries.reduce((sum, { text }) => sum + utf8Length(text), 0);
   if (totalBytes > MAX_SEARCH_TERMS_BYTES) {
-    throw new Error(`The dictionary data/terms.md needs ${totalBytes} bytes of search terms (spellings and replacements), over the ${MAX_SEARCH_TERMS_BYTES} byte limit; remove some rows`);
+    throw new Error(`The dictionary data/terms.md needs ${totalBytes} bytes of search terms (${what}), over the ${MAX_SEARCH_TERMS_BYTES} byte limit; remove some rows`);
   }
 }
 function buildTermSearch(terms, shieldReplacements) {
   const entries = [...buildEntriesOfCaseClass(terms, false, shieldReplacements), ...buildEntriesOfCaseClass(terms, true, shieldReplacements)];
-  checkFindTermsLimits(entries);
+  checkFindTermsLimits(entries, shieldReplacements);
   const findTerms = entries.map(({ text, isIgnoringCase }, index) => ({ id: String(index), text, wholeWord: true, matchCase: !isIgnoringCase }));
   return { findTerms, entries };
 }

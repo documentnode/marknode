@@ -210,13 +210,14 @@ function buildEntriesOfCaseClass(terms: readonly Term[], isMatchCase: boolean, s
 }
 
 /** Refuses a dictionary whose search terms are over what `doc.findTerms` takes, naming the file and the counts. */
-function checkFindTermsLimits(entries: readonly TermEntry[]): void {
+function checkFindTermsLimits(entries: readonly TermEntry[], withReplacements: boolean): void {
+  const what = withReplacements ? 'spellings and replacements' : 'spellings';
   if (entries.length > MAX_SEARCH_TERMS) {
-    throw new Error(`The dictionary data/terms.md needs ${entries.length} search terms (spellings and replacements), over the ${MAX_SEARCH_TERMS} limit; remove some rows`);
+    throw new Error(`The dictionary data/terms.md needs ${entries.length} search terms (${what}), over the ${MAX_SEARCH_TERMS} limit; remove some rows`);
   }
   const totalBytes = entries.reduce((sum, { text }) => sum + utf8Length(text), 0);
   if (totalBytes > MAX_SEARCH_TERMS_BYTES) {
-    throw new Error(`The dictionary data/terms.md needs ${totalBytes} bytes of search terms (spellings and replacements), over the ${MAX_SEARCH_TERMS_BYTES} byte limit; remove some rows`);
+    throw new Error(`The dictionary data/terms.md needs ${totalBytes} bytes of search terms (${what}), over the ${MAX_SEARCH_TERMS_BYTES} byte limit; remove some rows`);
   }
 }
 
@@ -229,7 +230,7 @@ function checkFindTermsLimits(entries: readonly TermEntry[]): void {
  */
 function buildTermSearch(terms: readonly Term[], shieldReplacements: boolean): TermSearch {
   const entries = [...buildEntriesOfCaseClass(terms, false, shieldReplacements), ...buildEntriesOfCaseClass(terms, true, shieldReplacements)];
-  checkFindTermsLimits(entries);
+  checkFindTermsLimits(entries, shieldReplacements);
   const findTerms = entries.map(({ text, isIgnoringCase }, index): FindTerm => ({ id: String(index), text, wholeWord: true, matchCase: !isIgnoringCase }));
   return { findTerms, entries };
 }

@@ -711,7 +711,7 @@ test('1100 lines of correct text shield the spelling inside each; the spelling o
 });
 
 /**
- * Makes `Date.now` a clock that each `doc.find` of `context` advances by `findDurationMs`, for the time budget. Returns the function that restores the real clock.
+ * Makes `Date.now` a clock that each `doc.findTerms` call of `context` advances by `findDurationMs`, for the time budget. Returns the function that restores the real clock.
  */
 function useFakeClock(context, findDurationMs) {
   let nowMs = 1_000_000;
@@ -1050,8 +1050,7 @@ async function findNextSelections(lines, termsMarkdown, selection) {
 }
 
 test('Find next term selects the next match when the cursor is after the 49th of 100 matches on one line', async () => {
-  // The first search returns 48 matches. A cursor on the same line after the 49th is not covered by them, and the
-  // line ratio of the lines read to the cursor's line is 1: the search must still grow instead of wrapping to the start.
+  // One call from the selection end returns the next match on the same line; it must not wrap to the start.
   const termsMarkdown = dictionary([['Github', 'GitHub']]);
   const lines = [Array.from({ length: 100 }, () => 'Github').join(' ')];
   const { actual } = await findNextSelections(lines, termsMarkdown, { range: range(0, 336, 342), text: 'Github' });
@@ -1269,13 +1268,13 @@ test('correct text that shields a spelling in 1100 lines is no change: three cha
 
 // ---- many matches of two case classes on one line --------
 
-const SAME_LINE_CLAMP_TERMS = dictionary([['foo', 'FOO'], ['Bar', 'BAR', 'yes']]);
+const SAME_LINE_TWO_CLASS_TERMS = dictionary([['foo', 'FOO'], ['Bar', 'BAR', 'yes']]);
 
 /**
  * Lines 0 to 4 hold 140 `foo` each (700 matches); line 5 holds 150 `Bar` (match-case) and then 400 `foo`, so the
  * first 1000 matches end on line 5, after the last `Bar`: both case classes have matches on that one line.
  */
-function createSameLineClampLines() {
+function createSameLineTwoClassLines() {
   return [
     ...Array.from({ length: 5 }, () => Array(140).fill('foo').join(' ')),
     [...Array(150).fill('Bar'), ...Array(400).fill('foo')].join(' '),
@@ -1283,10 +1282,10 @@ function createSameLineClampLines() {
 }
 
 test('Find next term selects the next match when two case classes both hold many matches on one line', async () => {
-  const lines = createSameLineClampLines();
+  const lines = createSameLineTwoClassLines();
   // The cursor is just after the 141st `Bar` of line 5; the next match is the 142nd (column 564).
   const selection = { range: range(5, 563, 563), text: '' };
-  const { actual, expected } = await findNextSelections(lines, SAME_LINE_CLAMP_TERMS, selection);
+  const { actual, expected } = await findNextSelections(lines, SAME_LINE_TWO_CLASS_TERMS, selection);
   assert.deepEqual(expected.selects, [range(5, 564, 567)]);
   assert.deepEqual(actual.selects, expected.selects);
   assert.deepEqual(actual.toasts, []);
@@ -1301,7 +1300,7 @@ test('Find next term from a selection after the last match of one case class on 
     lines.push(...createLines(5, 'foo Bar foo Bar'));
     for (const barIndex of [20, 60, 100, barCount - 1]) {
       const column = 4 * barIndex + 3;
-      const { actual, expected } = await findNextSelections(lines, SAME_LINE_CLAMP_TERMS, { range: range(lineCount, column, column), text: '' });
+      const { actual, expected } = await findNextSelections(lines, SAME_LINE_TWO_CLASS_TERMS, { range: range(lineCount, column, column), text: '' });
       assert.deepEqual(actual.selects, expected.selects, `${lineCount} lines, ${before} foo before, ${barCount} Bar, after Bar #${barIndex + 1}`);
       assert.deepEqual(actual.toasts, []);
     }
@@ -1309,7 +1308,7 @@ test('Find next term from a selection after the last match of one case class on 
 });
 
 test('Find next term run again from a selection inside the first 1000 matches visits every match of two classes once', async () => {
-  const lines = createSameLineClampLines();
+  const lines = createSameLineTwoClassLines();
   // The first 1000 of the 1250 matches in document order: lines 0 to 4 (700), the 150 `Bar` and 150 `foo` of line 5.
   const expectedStarts = [
     ...lines.slice(0, 5).flatMap((_, line) => Array.from({ length: 140 }, (_, index) => ({ line, column: 4 * index }))),
@@ -1318,7 +1317,7 @@ test('Find next term run again from a selection inside the first 1000 matches vi
   assert.equal(expectedStarts.length, 1000);
   let selection = { range: { version: 'v1', start: expectedStarts[699], end: { line: 4, column: 4 * 139 + 3 } }, text: '' };
   for (let step = 700; step < 1000; step++) {
-    const { context, log } = createFakeContext({ text: '', lines, termsMarkdown: SAME_LINE_CLAMP_TERMS, selection });
+    const { context, log } = createFakeContext({ text: '', lines, termsMarkdown: SAME_LINE_TWO_CLASS_TERMS, selection });
     await findNextTerm(context);
     assert.deepEqual(log.toasts, [], `step ${step}`);
     const [selected] = log.selects;
@@ -1326,7 +1325,7 @@ test('Find next term run again from a selection inside the first 1000 matches vi
     selection = { range: selected, text: '' };
   }
   // The 1001st match is found too: the search restarts at the end of the selection.
-  const { context, log } = createFakeContext({ text: '', lines, termsMarkdown: SAME_LINE_CLAMP_TERMS, selection });
+  const { context, log } = createFakeContext({ text: '', lines, termsMarkdown: SAME_LINE_TWO_CLASS_TERMS, selection });
   await findNextTerm(context);
   assert.deepEqual(log.toasts, []);
   assert.equal(log.selects.length, 1);
@@ -1336,9 +1335,9 @@ test('Find next term run again from a selection inside the first 1000 matches vi
 test('Replace terms with two classes that end on one line proposes the first 1000 changes', async () => {
   // 500 `foo` on lines 0 to 4, then 300 `Bar` and 600 `foo` on line 5.
   const lines = [...Array.from({ length: 5 }, () => Array(100).fill('foo').join(' ')), [...Array(300).fill('Bar'), ...Array(600).fill('foo')].join(' ')];
-  const reference = createFakeContext({ text: '', lines: [...lines], termsMarkdown: SAME_LINE_CLAMP_TERMS, ignoreFindLimit: true });
+  const reference = createFakeContext({ text: '', lines: [...lines], termsMarkdown: SAME_LINE_TWO_CLASS_TERMS, ignoreFindLimit: true });
   await replaceTerms(reference.context);
-  const { context, log } = createFakeContext({ text: '', lines: [...lines], termsMarkdown: SAME_LINE_CLAMP_TERMS });
+  const { context, log } = createFakeContext({ text: '', lines: [...lines], termsMarkdown: SAME_LINE_TWO_CLASS_TERMS });
   await replaceTerms(context);
   const toKeys = (reviewLog) => reviewLog.reviews[0].items.map((item) => `${item.range.start.line}:${item.range.start.column}:${item.replacement}`);
   assert.deepEqual(toKeys(log), toKeys(reference.log).slice(0, 1000));
@@ -1908,7 +1907,7 @@ test('a spelling whose own replacement stands over it is not proposed when an ea
   assert.deepEqual(await proposalsOf([['Pro Pro', 'Pro Pro Pro']], ['Pro Pro Pro Pro Pro']), [], 'Pro Pro self-overlap');
 });
 
-test('a spelling is dropped as inside its own replacement only where the replacement stands whole-word: Teams is proposed in Microsoft-Teams Rooms', async () => {
+test('a spelling is dropped as inside its own replacement only where the replacement stands whole-word: Rooms is proposed in MyTeams Rooms', async () => {
   assert.deepEqual(await proposalsOf([['Microsoft Teams', 'Microsoft Teams'], ['Rooms', 'Teams Rooms']], ['Open Microsoft Teams Rooms and MyTeams Rooms now.']), [['Teams Rooms', 'Rooms']]);
 });
 
