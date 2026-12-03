@@ -1,5 +1,7 @@
 // examples/replace-terms/src/terms.ts
 var MAX_TERM_BYTES = 1024;
+var MAX_SEARCH_TERMS = 1e4;
+var MAX_SEARCH_TERMS_BYTES = 1048576;
 var MISSING_TABLE_MESSAGE = "The dictionary data/terms.md has no table with Find and Replace with columns";
 function findColumnKey(row, columnName) {
   return Object.keys(row).find((header) => header.trim().toLowerCase() === columnName.toLowerCase());
@@ -114,8 +116,18 @@ function buildEntriesOfCaseClass(terms, isMatchCase, shieldReplacements) {
   }
   return [...spellingEntries, ...correctTextEntries, ...edgeEntries];
 }
+function checkFindTermsLimits(entries) {
+  if (entries.length > MAX_SEARCH_TERMS) {
+    throw new Error(`The dictionary data/terms.md needs ${entries.length} search terms (spellings and replacements), over the ${MAX_SEARCH_TERMS} limit; remove some rows`);
+  }
+  const totalBytes = entries.reduce((sum, { text }) => sum + utf8Length(text), 0);
+  if (totalBytes > MAX_SEARCH_TERMS_BYTES) {
+    throw new Error(`The dictionary data/terms.md needs ${totalBytes} bytes of search terms (spellings and replacements), over the ${MAX_SEARCH_TERMS_BYTES} byte limit; remove some rows`);
+  }
+}
 function buildTermSearch(terms, shieldReplacements) {
   const entries = [...buildEntriesOfCaseClass(terms, false, shieldReplacements), ...buildEntriesOfCaseClass(terms, true, shieldReplacements)];
+  checkFindTermsLimits(entries);
   const findTerms = entries.map(({ text, isIgnoringCase }, index) => ({ id: String(index), text, wholeWord: true, matchCase: !isIgnoringCase }));
   return { findTerms, entries };
 }
@@ -173,8 +185,8 @@ function isWordCharacter(character) {
 // examples/replace-terms/src/find-next.ts
 async function find_next_default(context) {
   const search = buildFindNextSearch(loadTerms(context.extension));
-  const selectionEnd = context.selection?.range.end ?? { line: 0, column: 0 };
-  const match = findFirstTermMatch(context.doc, search, selectionEnd) ?? findFirstTermMatch(context.doc, search);
+  const selectionEnd = context.selection?.range.end;
+  const match = findFirstTermMatch(context.doc, search, selectionEnd) ?? (selectionEnd === void 0 ? null : findFirstTermMatch(context.doc, search));
   if (match === null) {
     context.ui.toast("No terms found");
     return;

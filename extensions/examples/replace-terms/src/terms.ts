@@ -11,7 +11,7 @@ export interface Term {
 }
 
 /** What one entry of the `findTerms` list stands for: a text of a row, found under the id that is its index in the list. */
-export interface TermEntry {
+interface TermEntry {
   term: Term;
   /** The literal text searched. */
   text: string;
@@ -42,22 +42,25 @@ export interface TermMatch {
 }
 
 /** The longest text `doc.findTerms` accepts for one term, in UTF-8 bytes. */
-export const MAX_TERM_BYTES = 1024;
+const MAX_TERM_BYTES = 1024;
+/** The most terms one `doc.findTerms` call takes, and the most UTF-8 bytes of their texts in all (1 MiB). */
+const MAX_SEARCH_TERMS = 10000;
+const MAX_SEARCH_TERMS_BYTES = 1048576;
 /** The most matches `doc.findTerms` returns in one call, and the most items `ui.review` takes: the most a command works on. */
-export const MAX_MATCHES = 1000;
+const MAX_MATCHES = 1000;
 /**
  * The most operation calls one run may make. The host counts every operation except `extension.readData` and
  * `extension.readTable`: each `doc.*` and `ui.*` call (`findTerms`, `replaceText`, `ui.review`, `ui.select`, `ui.toast`).
  */
-export const MAX_OPERATION_CALLS = 200;
+const MAX_OPERATION_CALLS = 200;
 /** Replace terms makes these calls besides its searches: `ui.review` and `doc.replaceText`. */
-export const REPLACE_CALLS_BESIDES_SEARCHES = 2;
+const REPLACE_CALLS_BESIDES_SEARCHES = 2;
 /**
  * A run may use 5 s of script time, and the time spent waiting for `doc.findTerms` counts. No further search is started
  * once this many milliseconds have passed since the command started (reading the dictionary and building the list count):
  * what follows (the review and the write) stays well inside the rest.
  */
-export const NEW_SEARCH_START_DEADLINE_MS = 3000;
+const NEW_SEARCH_START_DEADLINE_MS = 3000;
 
 const MISSING_TABLE_MESSAGE = 'The dictionary data/terms.md has no table with Find and Replace with columns';
 
@@ -206,6 +209,17 @@ function buildEntriesOfCaseClass(terms: readonly Term[], isMatchCase: boolean, s
   return [...spellingEntries, ...correctTextEntries, ...edgeEntries];
 }
 
+/** Refuses a dictionary whose search terms are over what `doc.findTerms` takes, naming the file and the counts. */
+function checkFindTermsLimits(entries: readonly TermEntry[]): void {
+  if (entries.length > MAX_SEARCH_TERMS) {
+    throw new Error(`The dictionary data/terms.md needs ${entries.length} search terms (spellings and replacements), over the ${MAX_SEARCH_TERMS} limit; remove some rows`);
+  }
+  const totalBytes = entries.reduce((sum, { text }) => sum + utf8Length(text), 0);
+  if (totalBytes > MAX_SEARCH_TERMS_BYTES) {
+    throw new Error(`The dictionary data/terms.md needs ${totalBytes} bytes of search terms (spellings and replacements), over the ${MAX_SEARCH_TERMS_BYTES} byte limit; remove some rows`);
+  }
+}
+
 /**
  * The one list for `doc.findTerms`: the entries of the ignore-case rows, then those of the match-case rows, each in
  * the order of `buildEntriesOfCaseClass`. `doc.findTerms` takes the longest text at a position and, at one range, the
@@ -215,6 +229,7 @@ function buildEntriesOfCaseClass(terms: readonly Term[], isMatchCase: boolean, s
  */
 function buildTermSearch(terms: readonly Term[], shieldReplacements: boolean): TermSearch {
   const entries = [...buildEntriesOfCaseClass(terms, false, shieldReplacements), ...buildEntriesOfCaseClass(terms, true, shieldReplacements)];
+  checkFindTermsLimits(entries);
   const findTerms = entries.map(({ text, isIgnoringCase }, index): FindTerm => ({ id: String(index), text, wholeWord: true, matchCase: !isIgnoringCase }));
   return { findTerms, entries };
 }
@@ -297,8 +312,31 @@ function hasSpellingInside(term: Term, match: { range: TextRange; text: string; 
   });
 }
 
-export function comparePositions(a: TextPosition, b: TextPosition): number {
-  return a.line !== b.line ? a.line - b.line : a.column - b.column;
+/**
+ * True when the replacement of the row of `match` stands exactly in the line context `doc.findTerms` returned (`before` +
+ * the match + `after`) over the whole match, whole-word at an edge that is a word character: the spelling lies inside its
+ * own row's correct text (`Teams` in `Microsoft Teams Rooms` for the row `Rooms` -> `Teams Rooms`). Such a match is never
+ * proposed, however the matches overlapped: correct text can lose its start to an earlier overlapping match
+ * (`Microsoft Teams` in front of `Teams Rooms`), and the spelling would then be changed again in every run. Exact, also
+ * for an ignore-case row. Only a longer replacement can cover a match. A replacement that reaches beyond the line context
+ * (40 units each side) is not recognised. Native `indexOf` only.
+ */
+function isInsideOwnReplacement(match: { range: TextRange; text: string; before: string; after: string }, replacement: string): boolean {
+  if (replacement.length <= match.text.length || match.range.start.line !== match.range.end.line) {
+    return false;
+  }
+  const lineText = match.before + match.text + match.after;
+  const matchStart = match.before.length;
+  const matchEnd = matchStart + match.text.length;
+  for (let index = lineText.indexOf(replacement, Math.max(0, matchEnd - replacement.length)); index >= 0 && index <= matchStart; index = lineText.indexOf(replacement, index + 1)) {
+    const end = index + replacement.length;
+    const startsAtBoundary = !isWordCharacter(characterAt(replacement, 0)) || !isWordCharacter(characterBefore(lineText, index));
+    const endsAtBoundary = !isWordCharacter(characterBefore(replacement, replacement.length)) || !isWordCharacter(characterAt(lineText, end));
+    if (end >= matchEnd && startsAtBoundary && endsAtBoundary) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /** What a search ran out of before it was sure it had seen the first changes in document order. */
@@ -310,7 +348,7 @@ export function describeSearchLimit(reason: SearchStopReason): string {
 }
 
 /** Where a search runs and how long it has had. */
-export interface SearchOptions {
+interface SearchOptions {
   /** Limits the search to this node's section. */
   node?: NodeHandle;
   /** When the command started, in `Date.now()` milliseconds: the time budget counts from here (default: the call). */
@@ -387,7 +425,8 @@ function findSearchStopReason(startedAtMs: number, callsMade: number, callsBesid
 
 /**
  * The changes for Replace terms: the first `MAX_MATCHES` matches in document order whose text differs from the
- * replacement and is not correct text up to case. One `doc.findTerms` call returns up to 1000 matches, correct text
+ * replacement, is not correct text up to case and does not lie inside its own row's replacement
+ * (`isInsideOwnReplacement`). One `doc.findTerms` call returns up to 1000 matches, correct text
  * included (so it shields a shorter spelling inside it); while the result is truncated and no more than `MAX_MATCHES`
  * changes are known, the search continues from the end of the last match. One change more than the review takes is
  * looked for, so that a run with exactly `MAX_MATCHES` changes is known to have no more. The search stops before a call
@@ -410,7 +449,7 @@ export function collectChanges(doc: Doc, search: TermSearch, { node, startedAtMs
     callsMade += 1;
     for (const match of result.matches) {
       const entry = chooseEntryOfMatch(search, match);
-      if (match.text !== entry.term.replacement && !isCorrectUpToCase(entry, match)) {
+      if (match.text !== entry.term.replacement && !isCorrectUpToCase(entry, match) && !isInsideOwnReplacement(match, entry.term.replacement)) {
         changes.push({ range: match.range, text: match.text, term: entry.term });
       }
     }

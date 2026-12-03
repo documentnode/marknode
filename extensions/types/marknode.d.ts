@@ -78,7 +78,7 @@ export interface FindTerm {
   matchCase?: boolean;
   /** The text to look for, literally: at most 1,024 bytes, on one line (no line break), and not only whitespace. It is not trimmed. */
   text: string;
-  /** Match only where the term does not continue a word. A word is a run of letters, digits and underscores of any script, so the character before the match must not be one when the term starts with one, and the character after must not be one when the term ends with one. A term that starts or ends with other characters (`.NET`, `C#`, `Yahoo!`) is held to this only at its word-character end. False when absent. */
+  /** Match only where the term does not continue a word. Word characters are Unicode alphabetic characters, marks, decimal digits, connector punctuation and join controls, as for `find`'s whole word; so the character before the match must not be one when the term starts with one, and the character after must not be one when the term ends with one. A term that starts or ends with other characters (`.NET`, `C#`, `Yahoo!`) is held to this only at its word-character end. False when absent. */
   wholeWord?: boolean;
 }
 

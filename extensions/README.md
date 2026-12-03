@@ -227,10 +227,14 @@ a dictionary after the user has reviewed each change, and selects the next term.
   dictionary data/terms.md has no table with Find and Replace with columns".
 - **One `findTerms` call for the whole dictionary.** `buildReplaceSearch` and `buildFindNextSearch` turn the
   dictionary into one list of terms, each `wholeWord: true`, `matchCase` as its row says, with the
-  index in the list as its `id`; a table of entries maps each `id` back to its row. A dictionary of 1,200 rows
-  (2,400 spellings) is one call (the limits are 10,000 terms, 1 MiB of text, 1,024 bytes a text). A
-  spelling over 1,024 bytes throws a message naming it; a replacement over that is simply not
-  searched as correct text.
+  index in the list as its `id`; a table of entries maps each `id` back to its row. Replace terms
+  also lists each row's replacement, so a row counts as its spellings plus its replacement. The
+  limits of one call are 10,000 terms, 1 MiB of text and 1,024 bytes a text: a dictionary over the first
+  two throws a message naming data/terms.md and the counts ("needs N search terms (spellings and
+  replacements), over the 10000 limit; remove some rows"), and a spelling over 1,024 bytes throws a message
+  naming it; a replacement over that is simply not searched as correct text. The run's 5 s of script time
+  is the practical limit: about 1,200 rows run comfortably, and 2,400 rows reach the time limit (reading the
+  table, building the list and sending it to the host are all time spent before the first result).
 - **The order of the list is the tie-break.** At one range the earlier term wins, so the list holds, for the Match case
   `no` rows then for the Match case `yes` rows: the spellings; then the correct text (the spellings that are their
   row's replacement, `Marknode` for `MarkNode`, then the replacements); then the replacements that start or end with
@@ -253,7 +257,13 @@ a dictionary after the user has reviewed each change, and selects the next term.
   already in the document alone, and once the changes are accepted a run again proposes nothing. Because the matches are leftmost,
   a correct text that overlaps itself or another text that starts inside it is found at its first start only: with `Bora Bora`
   → `Bora Bora` and `Bora` → `BORAX` on `Fly to Bora Bora Bora`, the first two are the correct text and the third `Bora` is
-  proposed. (A row for a spelling inside such a run can take two runs to settle.)
+  proposed.
+- **A spelling inside its own row's replacement is not proposed.** Where the replacement of the row stands over
+  the match, whole-word (at an edge that is a word character) and exactly as written, within the 40 characters of
+  `before` and `after` the match carries, the match is correct text that an earlier overlapping match took the start
+  of, and it is left alone: with `Microsoft Teams` → `Microsoft Teams` and `Rooms` → `Teams Rooms`, the `Teams` of
+  `Microsoft Teams Rooms` is not turned into `Microsoft Teams Teams Rooms`. A replacement that reaches beyond the 40
+  characters is not recognised.
 - **A replacement with punctuation at an edge** (`.NET`, `C#`, `Yahoo!`) needs no special search: `wholeWord`
   asks for a boundary only at an edge that is a word character, so `NET` → `.NET` leaves a `.NET` already in the
   document alone instead of turning it into `..NET`. The same holds for a spelling that starts or ends with
@@ -278,7 +288,10 @@ a dictionary after the user has reviewed each change, and selects the next term.
   `{ skip: 'code', from: <end of selection.range>, limit: 1 }` returns the first match that starts at or after the selection
   (the document start when `selection` is `null`), however far into the document it is; with none, a second call
   without `from` wraps to the first match of the document, and with neither the toast is "No terms found". It selects the
-  match with `ui.select(match.range)`. It does not search replacements, because a replacement is not a spelling.
+  match with `ui.select(match.range)`. It does not search replacements, because a replacement is not a spelling. The search starts at the end of the selection,
+  so with the cursor inside a longer match it can select a shorter term inside it: with rows `Mark Node` and `Node` and the
+  cursor in the middle of `Mark` it selects `Node` before the `Mark Node` that surrounds it. With no selection it makes
+  one call and does not wrap.
 
 ## Permissions and approval
 

@@ -1,5 +1,7 @@
 // examples/replace-terms/src/terms.ts
 var MAX_TERM_BYTES = 1024;
+var MAX_SEARCH_TERMS = 1e4;
+var MAX_SEARCH_TERMS_BYTES = 1048576;
 var MAX_MATCHES = 1e3;
 var MAX_OPERATION_CALLS = 200;
 var REPLACE_CALLS_BESIDES_SEARCHES = 2;
@@ -118,8 +120,18 @@ function buildEntriesOfCaseClass(terms, isMatchCase, shieldReplacements) {
   }
   return [...spellingEntries, ...correctTextEntries, ...edgeEntries];
 }
+function checkFindTermsLimits(entries) {
+  if (entries.length > MAX_SEARCH_TERMS) {
+    throw new Error(`The dictionary data/terms.md needs ${entries.length} search terms (spellings and replacements), over the ${MAX_SEARCH_TERMS} limit; remove some rows`);
+  }
+  const totalBytes = entries.reduce((sum, { text }) => sum + utf8Length(text), 0);
+  if (totalBytes > MAX_SEARCH_TERMS_BYTES) {
+    throw new Error(`The dictionary data/terms.md needs ${totalBytes} bytes of search terms (spellings and replacements), over the ${MAX_SEARCH_TERMS_BYTES} byte limit; remove some rows`);
+  }
+}
 function buildTermSearch(terms, shieldReplacements) {
   const entries = [...buildEntriesOfCaseClass(terms, false, shieldReplacements), ...buildEntriesOfCaseClass(terms, true, shieldReplacements)];
+  checkFindTermsLimits(entries);
   const findTerms = entries.map(({ text, isIgnoringCase }, index) => ({ id: String(index), text, wholeWord: true, matchCase: !isIgnoringCase }));
   return { findTerms, entries };
 }
@@ -176,6 +188,23 @@ function hasSpellingInside(term, match) {
     return false;
   });
 }
+function isInsideOwnReplacement(match, replacement) {
+  if (replacement.length <= match.text.length || match.range.start.line !== match.range.end.line) {
+    return false;
+  }
+  const lineText = match.before + match.text + match.after;
+  const matchStart = match.before.length;
+  const matchEnd = matchStart + match.text.length;
+  for (let index = lineText.indexOf(replacement, Math.max(0, matchEnd - replacement.length)); index >= 0 && index <= matchStart; index = lineText.indexOf(replacement, index + 1)) {
+    const end = index + replacement.length;
+    const startsAtBoundary = !isWordCharacter(characterAt(replacement, 0)) || !isWordCharacter(characterBefore(lineText, index));
+    const endsAtBoundary = !isWordCharacter(characterBefore(replacement, replacement.length)) || !isWordCharacter(characterAt(lineText, end));
+    if (end >= matchEnd && startsAtBoundary && endsAtBoundary) {
+      return true;
+    }
+  }
+  return false;
+}
 function describeSearchLimit(reason) {
   return reason === "time" ? "the time a command may take" : "the number of operation calls a command may make";
 }
@@ -231,7 +260,7 @@ function collectChanges(doc, search, { node, startedAtMs = Date.now() } = {}) {
     callsMade += 1;
     for (const match of result.matches) {
       const entry = chooseEntryOfMatch(search, match);
-      if (match.text !== entry.term.replacement && !isCorrectUpToCase(entry, match)) {
+      if (match.text !== entry.term.replacement && !isCorrectUpToCase(entry, match) && !isInsideOwnReplacement(match, entry.term.replacement)) {
         changes.push({ range: match.range, text: match.text, term: entry.term });
       }
     }
